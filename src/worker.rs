@@ -118,7 +118,7 @@ impl Supervisor {
     async fn run_task(&self, id: &str) -> Result<()> {
         let outcome = self.run_task_inner(id).await;
         if let Err(error) = &outcome {
-            if let Ok(status) = self.db.call("task_status", json!({"task_id":id})).await {
+            if let Ok(status) = self.db.call("task_runtime", json!({"task_id":id})).await {
                 if status["status"] == "running" || status["status"] == "waiting" {
                     let generation = status["generation"].as_i64().unwrap_or_default();
                     let result = json!({

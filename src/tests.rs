@@ -134,6 +134,7 @@ fn wait_without_selector_takes_earliest_unacked_child_event() {
         json!({"worker_id":"parent","generation":generation}),
     );
     assert_eq!(first["event"]["task_id"], "first");
+    assert_eq!(first["event"]["result"], "one");
     call(
         &mut db,
         "ack",
@@ -145,6 +146,7 @@ fn wait_without_selector_takes_earliest_unacked_child_event() {
         json!({"worker_id":"parent","generation":generation}),
     );
     assert_eq!(second["event"]["task_id"], "second");
+    assert_eq!(second["event"]["result"], "two");
 }
 
 #[test]
@@ -185,17 +187,46 @@ fn recovery_reconciles_claimed_unacked_result_with_event_and_generation() {
         json!({"worker_id":"parent","generation":1,"request_id":"child-req"}),
     );
     db.execute("INSERT INTO events(task_id,status,result,acked,claimed_by) VALUES('child','completed','\"evidence\"',0,'parent')",[]).unwrap();
+    let event_id = db.last_insert_rowid();
+    db.execute("UPDATE tasks SET status='completed' WHERE id='child'", [])
+        .unwrap();
     let recovered = call(&mut db, "recover", json!({}));
     assert_eq!(recovered["recovered"], true);
     let parent = call(&mut db, "task_status", json!({"task_id":"parent"}));
-    assert_eq!(parent["status"], "needs_review");
-    assert_eq!(parent["generation"], 2);
-    let evidence = &parent["result"]["unacknowledged_events"][0];
-    assert_eq!(evidence["task_id"], "child");
-    assert_eq!(evidence["claimed_by"], "parent");
-    assert_eq!(evidence["acked"], false);
-    assert!(evidence["event_id"].as_i64().is_some());
-    assert_eq!(evidence["result"], "evidence");
+    assert_eq!(
+        parent,
+        json!({
+            "task_id":"parent","status":"needs_review","diagnostic":{
+                "reason":"Task needs review; see the terminal event for details",
+                "unacknowledged_events":[{
+                    "event_id":event_id,"status":"completed","acked":false
+                },{"event_id":2,"status":"needs_review","acked":false}]
+            }
+        })
+    );
+    assert_eq!(
+        call(&mut db, "task_runtime", json!({"task_id":"parent"}))["generation"],
+        2
+    );
+    let full = call(&mut db, "poll", json!({"anchor":event_id}));
+    let recovery = &full["event"]["result"];
+    assert_eq!(recovery["previous_generation"], 1);
+    assert_eq!(recovery["wait_request_id"], "child-req");
+    assert_eq!(recovery["recovered_status"], "waiting");
+    assert_eq!(
+        recovery["unacknowledged_events"],
+        json!([{
+            "event_id":event_id,"task_id":"child","status":"completed","acked":false,"claimed_by":"parent","result":"evidence"
+        }])
+    );
+    call(&mut db, "ack", json!({"event_id":event_id}));
+    let parent = call(&mut db, "task_status", json!({"task_id":"parent"}));
+    assert_eq!(
+        parent["diagnostic"]["unacknowledged_events"],
+        json!([{
+            "event_id":2,"status":"needs_review","acked":false
+        }])
+    );
 }
 
 #[test]
@@ -236,8 +267,8 @@ fn wait_is_immediate_and_child_completion_resumes_same_parent_generation() {
             &mut db,
             "wait",
             json!({"worker_id":"parent","generation":pg,"request_id":"child-req"})
-        )["event"]["event_id"],
-        result["event"]["event_id"]
+        ),
+        result
     );
     let claim: String = db
         .query_row("SELECT claimed_by FROM events", [], |r| r.get(0))
@@ -374,9 +405,19 @@ fn early_settled_parent_exposes_unawaited_child_state() {
     );
     assert_eq!(terminal["action"], "finish");
     let state = call(&mut db, "task_status", json!({"task_id":"parent"}));
-    assert_eq!(state["status"], "completed_with_unawaited");
-    assert_eq!(state["result"]["unawaited"][0]["task_id"], "child");
-    assert_eq!(state["unawaited"][0]["status"], "queued");
+    assert_eq!(
+        state,
+        json!({
+            "task_id":"parent","status":"completed_with_unawaited","unawaited":[{"task_id":"child","status":"queued"}]
+        })
+    );
+    let event = call(&mut db, "poll", json!({}));
+    assert_eq!(
+        event["event"]["result"],
+        json!({
+            "assistant_result":"parent done","unawaited":[{"task_id":"child","status":"queued"}]
+        })
+    );
     assert_eq!(
         db.query_row(
             "SELECT status FROM events WHERE task_id='parent'",
@@ -386,4 +427,89 @@ fn early_settled_parent_exposes_unawaited_child_state() {
         .unwrap(),
         "completed_with_unawaited"
     );
+}
+
+#[test]
+fn task_status_needs_only_metadata_and_bounds_unacknowledged_events() {
+    let mut db = Connection::open_in_memory().unwrap();
+    // No result/anchor/generation columns: even exceptional status must not read them.
+    db.execute_batch("CREATE TABLE tasks(id TEXT PRIMARY KEY,status TEXT,owner_worker_id TEXT);
+        CREATE TABLE events(id INTEGER PRIMARY KEY,task_id TEXT,status TEXT,acked INTEGER,claimed_by TEXT);
+        INSERT INTO tasks VALUES('parent','running',NULL),('child','completed','parent'),('other','completed',NULL);
+        INSERT INTO events VALUES(1,'child','completed',1,'parent'),(2,'other','completed',0,NULL),
+            (3,'child','completed',0,NULL);").unwrap();
+    assert_eq!(
+        call(&mut db, "task_status", json!({"task_id":"parent"})),
+        json!({"task_id":"parent","status":"running"})
+    );
+    for value in [json!(true), json!(false), Value::Null] {
+        let error = db_call(
+            &mut db,
+            "task_status",
+            &json!({"task_id":"parent","include_result":value}),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "task_status does not support include_result"
+        );
+    }
+    db.execute_batch(
+        "UPDATE tasks SET status='needs_review' WHERE id='parent';
+        WITH RECURSIVE ids(n) AS (VALUES(4) UNION ALL SELECT n+1 FROM ids WHERE n<20)
+        INSERT INTO events SELECT n,'child','completed',0,'parent' FROM ids;",
+    )
+    .unwrap();
+    let row = call(&mut db, "task_status", json!({"task_id":"parent"}));
+    let diagnostic = &row["diagnostic"];
+    assert_eq!(diagnostic["more_unacknowledged_events"], true);
+    let events = diagnostic["unacknowledged_events"].as_array().unwrap();
+    assert_eq!(events.len(), 16);
+    for (id, event) in (3..=18).zip(events) {
+        assert_eq!(
+            event,
+            &json!({"event_id":id,"status":"completed","acked":false})
+        );
+    }
+}
+
+#[test]
+fn task_status_summary_scopes_frontend_anchors_and_worker_direct_children() {
+    let mut db = db();
+    add_task(&db, "branch-a", "a", "running", 1, None);
+    add_task(&db, "branch-b", "b", "queued", 0, None);
+    add_task(&db, "child", "c", "completed", 1, Some("branch-a"));
+    add_task(&db, "grandchild", "g", "running", 1, Some("child"));
+    db.execute("UPDATE tasks SET anchor='anchor-a' WHERE id='branch-a'", [])
+        .unwrap();
+    db.execute("UPDATE tasks SET anchor='anchor-b' WHERE id='branch-b'", [])
+        .unwrap();
+    db.execute("INSERT INTO events(task_id,status,result,anchor,acked) VALUES('branch-a','running','null','anchor-a',0),('branch-b','queued','null','anchor-b',0)", []).unwrap();
+
+    let frontend = call(&mut db, "task_status", json!({"anchors":["anchor-a"]}));
+    assert_eq!(
+        frontend,
+        json!({"running_count":1,"pending_events":1,"tasks":[{"task_id":"branch-a","status":"running"}]})
+    );
+    let worker = call(&mut db, "task_status", json!({"worker_id":"branch-a"}));
+    assert_eq!(
+        worker,
+        json!({"running_count":0,"pending_events":0,"tasks":[{"task_id":"child","status":"completed","unawaited":[{"task_id":"grandchild","status":"running"}]}]})
+    );
+    assert!(db_call(
+        &mut db,
+        "task_status",
+        &json!({"task_id":"branch-b","anchors":["anchor-a"]})
+    )
+    .is_err());
+    assert_eq!(
+        call(&mut db, "task_status", json!({"worker_id":"child"}))["tasks"][0]["task_id"],
+        "grandchild"
+    );
+    assert!(db_call(
+        &mut db,
+        "task_status",
+        &json!({"worker_id":"branch-a","task_id":"grandchild"})
+    )
+    .is_err());
 }

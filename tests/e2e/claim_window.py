@@ -212,8 +212,11 @@ def main():
                 assert new_pid != proxy_pid, (new_pid, proxy_pid)
                 parent_row = rpc("task_status", task_id=task)
                 assert parent_row["status"] == "needs_review", parent_row
-                assert parent_row["generation"] >= 2, parent_row
-                diagnostic = parent_row["result"]
+                with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as db:
+                    generation = db.execute("SELECT generation FROM tasks WHERE id=?", (task,)).fetchone()[0]
+                    (payload,) = db.execute("SELECT result FROM events WHERE task_id=? ORDER BY id DESC LIMIT 1", (task,)).fetchone()
+                assert generation >= 2, generation
+                diagnostic = json.loads(payload)
                 matches = [event for event in diagnostic.get("unacknowledged_events", [])
                            if event.get("event_id") == proxy_evidence["event_id"]]
                 assert matches, (proxy_evidence, diagnostic)

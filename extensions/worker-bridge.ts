@@ -77,8 +77,10 @@ export default function (pi: ExtensionAPI) {
     },
   });
   pi.registerTool({ ...statusTool,
-    description: "Read the engine's task status, optionally by task ID.",
-    async execute(_id, input, signal) { return result(await client.call("task_status", input, signal)); },
+    description: "Read lightweight status for a subtask, or list your direct subtasks. Use wait to consume a result.",
+    async execute(_id, { task_id }, signal) {
+      return result(await client.call("task_status", task_id === undefined ? {} : { task_id }, signal));
+    },
   });
   pi.registerTool({ ...cancelTool,
     description: "Request cancellation of a subtask by task ID.",

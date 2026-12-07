@@ -353,13 +353,21 @@ def observe(pi):
         with sock.makefile("rwb") as stream:
             seq = 0
 
-            def rpc(method, **params):
+            def rpc(method, *, error=None, **params):
                 nonlocal seq
                 seq += 1
+                if method == "task_status" and "task_id" in params and "anchors" not in params:
+                    with journal(pi) as db:
+                        row = db.execute("SELECT anchor FROM tasks WHERE id=?", (params["task_id"],)).fetchone()
+                    params["anchors"] = [row[0]] if row and row[0] else []
                 stream.write(json.dumps({"jsonrpc": "2.0", "id": seq, "method": method, "params": params}).encode() + b"\n")
                 stream.flush()
                 envelope = json.loads(stream.readline())
-                assert envelope.get("jsonrpc") == "2.0" and envelope.get("id") == seq and "result" in envelope, envelope
+                assert envelope.get("jsonrpc") == "2.0" and envelope.get("id") == seq, envelope
+                if error is not None:
+                    assert "result" not in envelope and envelope.get("error") == {"code": -32000, "message": error}, envelope
+                    return envelope["error"]
+                assert "result" in envelope and "error" not in envelope, envelope
                 return envelope["result"]
 
             assert rpc("hello", role="frontend", token=endpoint["token"])["ok"] is True
@@ -408,14 +416,26 @@ def frontend_reply(messages, users, tools):
     raise AssertionError(f"unexpected foreground prompt: {latest}")
 
 
+def journal(pi):
+    (path,) = Path(pi.env["XDG_STATE_HOME"]).glob("dokana/*/journal.sqlite")
+    return closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True))
+
+
 def completed(pi, rpc, task, marker):
     def check():
-        row = rpc("task_status", task_id=task)
-        if row["status"] in ("queued", "running", "waiting", "waiting_child", "resuming"):
+        with journal(pi) as db:
+            status, anchor = db.execute("SELECT status,anchor FROM tasks WHERE id=?", (task,)).fetchone()
+        if status in ("queued", "running", "waiting", "waiting_child", "resuming"):
             assert not pi.errors, pi.diagnostics()
             return None
-        assert row["status"] == "completed" and marker in json.dumps(row["result"]), row
-        return row
+        assert status == "completed", status
+        if anchor:
+            row = rpc("task_status", task_id=task)
+            assert row == {"task_id": task, "status": "completed"}, row
+        with journal(pi) as db:
+            (payload,) = db.execute("SELECT result FROM events WHERE task_id=?", (task,)).fetchone()
+        assert json.loads(payload) == marker, payload
+        return {"task_id": task, "status": status}
     return until(f"task {task} completed with {marker}", check, pi.diagnostics)
 
 
@@ -460,6 +480,10 @@ def result_frames(binary, engine):
                                   and e["message"].get("customType") == "dokana:result"
                                   and e["message"].get("details", {}).get("task_id") == task, start)["message"]
                 row = rpc("task_status", task_id=task)
+                if job.endswith("-text"):
+                    error = rpc("task_status", task_id=task, include_result=True,
+                                error="task_status does not support include_result")
+                    print(f"task_status RPC include_result=true: {error}")
                 until(f"foreground acked {job}", lambda: True if rpc("poll") == {"empty": True} else None,
                       pi.diagnostics)
             worker = until(f"persisted Pi assistant message for {job}", lambda: last_worker_message(pi, job),
@@ -467,36 +491,43 @@ def result_frames(binary, engine):
             details = message["details"]
             header, _, body = text(message).partition("\n")
             print(f"{job}: Pi stopReason={worker.get('stopReason')!r} content={worker.get('content')!r} "
-                  f"errorMessage={worker.get('errorMessage')!r}; task_status={row['status']} result={row['result']!r}; "
+                  f"errorMessage={worker.get('errorMessage')!r}; task_status={row!r}; "
                   f"foreground body={body!r}", flush=True)
-            assert details["status"] == row["status"] and details["result"] == row["result"], (row, details)
-            assert header == f"Task {task} {row['status']}:", message
             try:
+                assert not {"result", "anchor", "generation", "unawaited"} & row.keys(), row
+                assert details["task_id"] == task and isinstance(details["event_id"], int), details
+                assert header == f"Task {task} {details['status']}:", message
                 if job.endswith("-text"):
                     assert worker["stopReason"] == "stop" and any(p["type"] == "text" for p in worker["content"]), worker
                     assert text(worker) == expected, worker
-                    assert row["status"] == "completed", row
-                    actual = row["result"]
-                    if isinstance(actual, list):
-                        assert all(p.get("type") == "text" for p in actual), row
-                        actual = text({"content": actual})
-                    assert actual == expected, f"task_status did not preserve final text: {row['result']!r}"
+                    assert row == {"task_id": task, "status": "completed"}, row
+                    assert details["status"] == "completed" and details["result"] == expected, details
                     assert body == expected, f"foreground did not show the final text verbatim: {body!r}"
                 else:
                     assert worker["content"] == [], worker
+                    assert row["task_id"] == task and row["status"] == "needs_review", row
+                    diagnostic = row["diagnostic"]
+                    assert diagnostic["reason"] == "Task needs review; see the terminal event for details", row
+                    assert set(diagnostic) <= {"reason", "unacknowledged_events", "more_unacknowledged_events"}, row
+                    for event in diagnostic.get("unacknowledged_events", []):
+                        assert set(event) == {"event_id", "status", "acked"} and event["acked"] is False, event
+                    assert details["status"] == "needs_review", details
+                    full = details["result"]
+                    assert json.loads(body) == full, message
+                    assert full["task_id"] == task and full["worker_pid"] == worker_pids[job], full
+                    assert full["generation"] == 1 and full["process_exit_code"] == 0, full
+                    assert full["stop_reason"] == worker["stopReason"] and full["content_types"] == [], full
                     if job.endswith("-error"):
                         assert worker["stopReason"] == "error" and rejected in worker["errorMessage"], worker
+                        assert full["reason"] == "Pi reported a provider/model error", full
+                        assert full["error"] == worker["errorMessage"], full
                     else:
                         assert worker["stopReason"] == "stop" and not worker.get("errorMessage"), worker
-                    assert row["status"] in ("needs_review", "failed"), f"no final text was reported as success: {row}"
-                    result = row["result"]
-                    diagnostic = (result.get("error") or result.get("reason")) if isinstance(result, dict) else result
-                    assert isinstance(diagnostic, str) and diagnostic.strip(), f"missing error diagnostic: {row}"
-                    assert (body if isinstance(result, str) else json.loads(body)) == result, message
+                        assert full["reason"] == "Pi settled without final assistant text" and full["error"] is None, full
             except (AssertionError, ValueError) as exc:
                 violations.append(f"{job}: {exc}")
     assert not violations, "\n".join(["result-frame regression:", *violations])
-    print("PASS real Pi final text and non-success results match task_status and foreground delivery")
+    print("PASS real Pi final text and full error delivery checked independently of lightweight task_status")
 
 
 def concurrent(binary, engine):
@@ -561,7 +592,7 @@ def hot_wait(binary, engine):
         assert len(parent_pids) == 4 and last.get("tool_call_id") == "e2e_wait_ready", last
         event = json.loads(text(last))
         assert event["task_id"] == receipt["task_id"] and event["status"] == "completed", event
-        assert child.marker in json.dumps(event["result"]), event
+        assert event["result"] == child.marker, event
         return parent_result
 
     def pending_wait(pi):
@@ -608,7 +639,7 @@ def two_child_wait(binary, engine):
     def take_event(last, call_id, child):
         event = take(last, call_id)
         assert event["task_id"] == receipts[child]["task_id"] and event["status"] == "completed", event
-        assert child.marker in json.dumps(event["result"]), event
+        assert event["result"] == child.marker, event
         received[child] = event["event_id"]
 
     def reply(request, port):
@@ -620,28 +651,34 @@ def two_child_wait(binary, engine):
         pid = model_pid(port)
         parent_pids.append(pid)
         step, last = len(parent_pids), messages[-1]
-        assert pid == parent_pids[0] and {"delegate", "wait"} <= tools, (parent_pids, tools)
-        if step <= 4:
+        assert pid == parent_pids[0] and {"delegate", "task_status", "wait"} <= tools, (parent_pids, tools)
+        if step <= 5:
             assert users == [parent], (step, users)
         if step == 1:
             return tool("two_delegate_a", "delegate", prompt=a.job)
         if step == 2:
             receipts[a] = take(last, "two_delegate_a")
-            return tool("two_delegate_b", "delegate", prompt=b.job)
+            return tool("two_status_direct", "task_status")
         if step == 3:
+            assert last.get("tool_call_id") == "two_status_direct", last
+            status = json.loads(text(last))
+            assert status == {"running_count": 1, "pending_events": 0,
+                              "tasks": [{"task_id": receipts[a]["task_id"], "status": "running"}]}, status
+            return tool("two_delegate_b", "delegate", prompt=b.job)
+        if step == 4:
             receipts[b] = take(last, "two_delegate_b")
             assert can_wait_a.wait(2 * TIMEOUT), "A was not observed completed before the first wait"
             return tool("two_wait_a", "wait", request_id=receipts[a]["request_id"])
-        if step == 4:
+        if step == 5:
             take_event(last, "two_wait_a", a)
             return tool("two_wait_b_pending", "wait", request_id=receipts[b]["request_id"])
-        if step == 5:
+        if step == 6:
             assert b.release.is_set(), "parent woke while B was still gated"
             assert last["role"] == "user" and users == [parent, text(last)] and users[-1] != parent, messages
             wake.append(users[-1])
             assert can_receive_b.wait(2 * TIMEOUT), "B claim was not observed before the resumed wait"
             return tool("two_wait_b_ready", "wait", request_id=receipts[b]["request_id"])
-        assert step == 6 and users == [parent, *wake], (step, users)
+        assert step == 7 and users == [parent, *wake], (step, users)
         take_event(last, "two_wait_b_ready", b)
         return result
 
@@ -667,8 +704,7 @@ def two_child_wait(binary, engine):
             assert len({a_id, b_id, parent_id}) == 3 and a_req != b_req, receipts
             assert len({pi.proc.pid, parent_pids[0], a_pid, b_pid}) == 4, (parent_pids, a_pid, b_pid)
             with observe(pi) as (rpc, _):
-                (journal,) = Path(pi.env["XDG_STATE_HOME"]).glob("dokana/*/journal.sqlite")
-                with closing(sqlite3.connect(f"{journal.as_uri()}?mode=ro", uri=True)) as db:
+                with journal(pi) as db:
                     assert set(db.execute("SELECT id,request_id FROM tasks WHERE owner_worker_id=?", (parent_id,))) == {
                         (a_id, a_req), (b_id, b_req),
                     }, receipts
@@ -679,7 +715,7 @@ def two_child_wait(binary, engine):
 
                     a.release.set()
                     completed(pi, rpc, a_id, a.marker)
-                    assert rpc("task_status", task_id=b_id)["status"] == "running"
+                    assert db.execute("SELECT status FROM tasks WHERE id=?", (b_id,)).fetchone() == ("running",)
                     (a_row,) = events()
                     assert a_row[1:] == (a_id, "completed", None, None, 0), a_row
                     a_done = (a_row[0], a_id, "completed", None, parent_id, 1)
@@ -688,7 +724,7 @@ def two_child_wait(binary, engine):
                     until("parent settled waiting for B", lambda: True if db.execute(
                         "SELECT status,wait_request_id,settled FROM tasks WHERE id=?", (parent_id,)
                     ).fetchone() == ("waiting", b_req, 1) else None, pi.diagnostics)
-                    assert received == {a: a_row[0]} and len(parent_pids) == 4 and not wake, (received, wake, parent_pids)
+                    assert received == {a: a_row[0]} and len(parent_pids) == 5 and not wake, (received, wake, parent_pids)
                     assert events() == [a_done], events()
 
                     start = len(pi.events)
@@ -705,7 +741,7 @@ def two_child_wait(binary, engine):
                     until("all events acked", lambda: True if rpc("poll") == {"empty": True} else None,
                           pi.diagnostics)
                     no_worker_processes(pi)
-                    assert len(parent_pids) == 6 and len(wake) == 1, (parent_pids, wake)
+                    assert len(parent_pids) == 7 and len(wake) == 1, (parent_pids, wake)
         finally:
             a.release.set()
             b.release.set()
@@ -719,17 +755,33 @@ def two_child_wait(binary, engine):
 def branch(binary, engine):
     owner = Gate("e2e-job-branch-owner")
     sibling = Gate("e2e-job-branch-sibling")
+    busy_started, busy_release = Event(), Event()
 
     def reply(request, port):
         messages, users, tools = split_messages(request)
+        if users[-1] == "e2e-branch-busy":
+            busy_started.set()
+            assert busy_release.wait(TIMEOUT), "foreground busy turn was not released"
+            return "e2e branch busy turn finished"
         for gate in (owner, sibling):
             if users[0] == gate.job:
                 return gate.reply(port)
             if gate.marker in users[-1]:
                 assert f"e2e-submit {gate.job}" in users, ("result escaped its branch", users)
+        latest = users[-1].split()
+        if latest[0] == "e2e-branch-tool" and messages[-1]["role"] != "tool":
+            name, args = latest[1], json.loads(" ".join(latest[2:]))
+            assert tools == {"delegate", "task_status", "cancel"}, tools
+            return tool("e2e_branch_check", name, **args)
         return frontend_reply(messages, users, tools)
 
     with launch(binary, reply, [FRONTEND, HERE / "probe.ts"], engine) as pi:
+        def branch_tool(name, **args):
+            start = pi.prompt(f"e2e-branch-tool {name} {json.dumps(args)}")
+            event = pi.wait(name, lambda e: e.get("type") == "tool_execution_end" and e.get("toolName") == name, start)
+            pi.settled(start)
+            return event
+
         try:
             start = pi.prompt("e2e-control seed")
             pi.assistant("answered e2e-control seed", start)
@@ -741,19 +793,49 @@ def branch(binary, engine):
             pi.navigate(seed)
             sibling_id = pi.submit(sibling.job)
             sibling.started(pi)
+            own = {"task_id": sibling_id, "status": "running"}
+            for args, expected in [({"task_id": sibling_id}, own), ({}, {
+                    "running_count": 1, "pending_events": 0, "tasks": [own]})]:
+                event = branch_tool("task_status", **args)
+                assert not event["isError"] and event["result"]["details"] == expected, event
+                assert json.loads(text(event["result"])) == expected, event
+                print(f"task_status frontend {args or 'list'}: {expected}")
+            for name in ("task_status", "cancel"):
+                event = branch_tool(name, task_id=owner_id)
+                assert event["isError"] and "task is not on this branch" in text(event["result"]), event
+                print(f"{name} frontend sibling denial: {text(event['result'])}")
             with observe(pi) as (rpc, _):
                 start = len(pi.events)
+                busy_start = pi.prompt("e2e-branch-busy")
+                until("foreground busy model request", lambda: True if busy_started.is_set() else None,
+                      pi.diagnostics)
                 owner.release.set()
-                owner_row = completed(pi, rpc, owner_id, owner.marker)
+                completed(pi, rpc, owner_id, owner.marker)
                 sibling.release.set()
-                sibling_row = completed(pi, rpc, sibling_id, sibling.marker)
-                assert owner_row["anchor"] and sibling_row["anchor"] and owner_row["anchor"] != sibling_row["anchor"]
+                completed(pi, rpc, sibling_id, sibling.marker)
+                with journal(pi) as db:
+                    (sibling_anchor,) = db.execute("SELECT anchor FROM tasks WHERE id=?", (sibling_id,)).fetchone()
+                pending = rpc("task_status", anchors=[sibling_anchor])
+                assert pending == {"running_count": 0, "pending_events": 1,
+                                   "tasks": [{"task_id": sibling_id, "status": "completed"}]}, pending
+                busy_release.set()
+                pi.assistant("e2e branch busy turn finished", busy_start)
+                pi.settled(busy_start)
                 # Seeing the later sibling result proves the delivery loop ran after owner completion.
-                pi.delivery(sibling.marker, sibling_id, start)
+                sibling_event = pi.delivery(sibling.marker, sibling_id, start)["message"]["details"]
                 pi.assistant("e2e foreground consumed result", start)
                 pi.settled(start)
+                def pending_cleared():
+                    row = rpc("task_status", anchors=[sibling_anchor])
+                    return row if row.get("pending_events") == 0 else None
+                cleared = until("task_status pending event count reaches zero after ACK", pending_cleared,
+                               pi.diagnostics)
+                assert cleared == {"running_count": 0, "pending_events": 0,
+                                   "tasks": [{"task_id": sibling_id, "status": "completed"}]}, cleared
                 assert all(owner.marker not in text(e.get("message", {})) for e in pi.events[start:]), pi.diagnostics()
-                assert rpc("poll")["event"]["task_id"] == owner_id, "owner event must remain pending on sibling branch"
+                owner_event = rpc("poll")["event"]
+                assert owner_event["task_id"] == owner_id, "owner event must remain pending on sibling branch"
+                assert owner_event["anchor"] and sibling_event["anchor"] and owner_event["anchor"] != sibling_event["anchor"]
                 sibling_leaf = pi.leaf()
                 start = len(pi.events)
                 pi.navigate(owner_leaf)
@@ -860,9 +942,14 @@ def cancel(binary, engine):
 
 def recovery(binary, engine):
     with interrupted_worker(binary, engine, "crash") as (pi, task, worker, fresh):
+        def generation():
+            with journal(pi) as db:
+                return db.execute("SELECT generation FROM tasks WHERE id=?", (task,)).fetchone()[0]
+
         with observe(pi) as (rpc, daemon_pid):
             before = rpc("task_status", task_id=task)
-            assert before["status"] == "running" and before["generation"] > 0, before
+            old_generation = generation()
+            assert before == {"task_id": task, "status": "running"} and old_generation > 0, before
             assert daemon_pid != pi.proc.pid and daemon_pid in descendants(), daemon_pid
             with watch_process(daemon_pid) as daemon:
                 signal.pidfd_send_signal(daemon, signal.SIGKILL)
@@ -874,8 +961,11 @@ def recovery(binary, engine):
         with observe(pi) as (rpc, new_pid):
             assert new_pid != daemon_pid, "reconnect did not find a new daemon"
             row = rpc("task_status", task_id=task)
-            fenced_generation = before["generation"] + 1  # Startup invalidates the old worker capability.
-            assert (row["task_id"], row["status"], row["generation"]) == (task, "needs_review", fenced_generation), (before, row)
+            fenced_generation = old_generation + 1  # Startup invalidates the old worker capability.
+            assert row["task_id"] == task and row["status"] == "needs_review", row
+            assert row["diagnostic"]["reason"] == "Task needs review; see the terminal event for details", row
+            assert set(row["diagnostic"]) <= {"reason", "unacknowledged_events", "more_unacknowledged_events"}, row
+            assert generation() == fenced_generation, (before, row)
             assert exited(worker, TIMEOUT), f"daemon crash left an active worker Pi\n{pi.diagnostics()}"
             no_worker_processes(pi)
             # A new job exercises the original frontend's reconnected engine and gives any
@@ -885,7 +975,7 @@ def recovery(binary, engine):
             completed(pi, rpc, pi.submit(fresh), "e2e-result-after-restart")
             no_worker_processes(pi)
             after = rpc("task_status", task_id=task)
-            assert (after["status"], after["generation"]) == ("needs_review", fenced_generation), (row, after)
+            assert after["status"] == "needs_review" and generation() == fenced_generation, (row, after)
     print("PASS daemon SIGKILL: original scope recovered as needs_review without replay or a surviving worker")
 
 

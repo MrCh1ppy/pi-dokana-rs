@@ -174,14 +174,14 @@ export default function (pi: ExtensionAPI) {
     },
   });
   pi.registerTool({ ...statusTool,
-    description: "Read status for one task or all known tasks on the current branch.",
+    description: "Read a lightweight status summary for one task or all known tasks on the current branch. Results arrive separately as background messages.",
     async execute(_id, { task_id }, signal, _update, ctx) {
-      const client = clientFor(ctx), { tasks } = branchTasks(ctx);
+      const client = clientFor(ctx), { tasks, anchors } = branchTasks(ctx);
       if (task_id !== undefined) {
         if (!tasks.has(task_id)) throw new Error("Dokana: task is not on this branch");
-        return result(await client.call("task_status", { task_id }, signal));
+        return result(await client.call("task_status", { task_id, anchors: [...anchors] }, signal));
       }
-      return result(await Promise.all([...tasks].map((id) => client.call("task_status", { task_id: id }, signal))));
+      return result(await client.call("task_status", { anchors: [...anchors] }, signal));
     },
   });
   pi.registerTool({ ...cancelTool,

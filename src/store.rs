@@ -89,7 +89,12 @@ fn authorize(db: &Connection, p: &Value) -> Result<Value> {
                 true
             }
         }
-        "task_status" | "cancel" => owns_task(db, id, p["task_id"].as_str().unwrap_or_default())?,
+        "task_status" => p["task_id"]
+            .as_str()
+            .map(|task| owns_task(db, id, task))
+            .transpose()?
+            .unwrap_or(true),
+        "cancel" => owns_task(db, id, p["task_id"].as_str().unwrap_or_default())?,
         "ack" => db.query_row(
             "SELECT EXISTS(SELECT 1 FROM events WHERE id=? AND claimed_by=?)",
             params![p["event_id"].as_i64().unwrap_or(-1), id],
@@ -162,34 +167,120 @@ fn task_runtime(db: &Connection, p: &Value) -> Result<Value> {
     let id = p["task_id"]
         .as_str()
         .ok_or_else(|| anyhow!("task_id required"))?;
-    let row: Option<(String, Option<String>)> = db
+    let row: Option<(String, Option<String>, i64)> = db
         .query_row(
-            "SELECT status,wait_request_id FROM tasks WHERE id=?",
+            "SELECT status,wait_request_id,generation FROM tasks WHERE id=?",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .ok();
-    let Some((status, wait_request_id)) = row else {
+    let Some((status, wait_request_id, generation)) = row else {
         return Err(anyhow!("task not found"));
     };
-    Ok(json!({"status":status,"wait_request_id":wait_request_id}))
+    Ok(json!({"status":status,"wait_request_id":wait_request_id,"generation":generation}))
 }
 
 fn task_status(db: &Connection, p: &Value) -> Result<Value> {
-    let id = p["task_id"]
-        .as_str()
-        .ok_or_else(|| anyhow!("task_id required"))?;
-    let mut stmt = db.prepare("SELECT id,status,result,anchor,generation FROM tasks WHERE id=?")?;
-    let mut task = stmt.query_row([id], |r| {
-        Ok(json!({
-            "task_id":r.get::<_,String>(0)?,"status":r.get::<_,String>(1)?,
-            "result":decode_result(&r.get::<_,String>(2)?),
-            "anchor":r.get::<_,Option<String>>(3)?,"generation":r.get::<_,i64>(4)?,
-        }))
-    })?;
+    if p.get("include_result").is_some() {
+        return Err(anyhow!("task_status does not support include_result"));
+    }
+    let tx = db.unchecked_transaction()?;
+    let worker = p["worker_id"].as_str();
+    let mut stmt = if worker.is_some() {
+        tx.prepare("SELECT id,status FROM tasks WHERE owner_worker_id=? ORDER BY rowid")?
+    } else if !p.get("anchors").is_some() && p["task_id"].is_string() {
+        tx.prepare("SELECT id,status FROM tasks WHERE id=? ORDER BY rowid")?
+    } else {
+        tx.prepare("SELECT id,status FROM tasks WHERE anchor IN (SELECT value FROM json_each(?)) ORDER BY rowid")?
+    };
+    let anchors_value = p
+        .get("anchors")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let anchors = serde_json::to_string(&anchors_value)?;
+    let rows = if let Some(worker) = worker {
+        stmt.query_map([worker], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    } else if !p.get("anchors").is_some() && p["task_id"].is_string() {
+        stmt.query_map([p["task_id"].as_str().unwrap()], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        stmt.query_map([anchors.clone()], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
     drop(stmt);
-    task["unawaited"] = json!(unawaited_children(db, id)?);
-    Ok(task)
+    let requested = p["task_id"].as_str();
+    let mut tasks = Vec::new();
+    for (id, status) in rows {
+        if requested.is_some_and(|wanted| wanted != id) {
+            continue;
+        }
+        let mut task = json!({"task_id":id,"status":status});
+        let unawaited = unawaited_children(&tx, &id)?;
+        if !unawaited.is_empty() {
+            task["unawaited"] = json!(unawaited);
+        }
+        if status == "needs_review" {
+            // The journal's result can contain arbitrary text, including nested child results.
+            // Summarize current unacknowledged events directly, not the historical result snapshot.
+            let mut events_stmt = tx.prepare(
+                "SELECT e.id,e.status FROM events e
+             WHERE e.acked=0 AND (e.task_id=?1 OR e.claimed_by=?1 OR EXISTS(
+                 SELECT 1 FROM tasks t WHERE t.id=e.task_id AND t.owner_worker_id=?1
+             )) ORDER BY e.id LIMIT 17",
+            )?;
+            let mut events = events_stmt
+                .query_map([id], |r| {
+                    Ok(json!({
+                        "event_id":r.get::<_,i64>(0)?,"status":r.get::<_,String>(1)?,
+                        "acked":false,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut diagnostic =
+                json!({"reason":"Task needs review; see the terminal event for details"});
+            if events.len() > 16 {
+                events.truncate(16);
+                diagnostic["more_unacknowledged_events"] = json!(true);
+            }
+            if !events.is_empty() {
+                diagnostic["unacknowledged_events"] = json!(events);
+            }
+            task["diagnostic"] = diagnostic;
+        }
+        tasks.push(task);
+    }
+    let result = if requested.is_some() {
+        tasks
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("task not visible"))?
+    } else {
+        let running_count = tasks
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t["status"].as_str(),
+                    Some("queued" | "running" | "waiting" | "waiting_child" | "resuming")
+                )
+            })
+            .count();
+        let pending_events: i64 = if let Some(worker) = worker {
+            tx.query_row("SELECT count(*) FROM events e JOIN tasks t ON t.id=e.task_id WHERE t.owner_worker_id=? AND e.acked=0", [worker], |r| r.get(0))?
+        } else {
+            tx.query_row("SELECT count(*) FROM events e WHERE e.acked=0 AND e.anchor IN (SELECT value FROM json_each(?))", [anchors], |r| r.get(0))?
+        };
+        json!({"running_count":running_count,"pending_events":pending_events,"tasks":tasks})
+    };
+    tx.commit()?;
+    Ok(result)
 }
 
 fn finish(db: &mut Connection, p: &Value) -> Result<Value> {

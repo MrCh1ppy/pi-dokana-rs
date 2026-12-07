@@ -102,7 +102,16 @@ pub(crate) async fn client(
                     "delegate" | "task_status" | "wait" | "cancel" | "ack" | "poll" | "settled" => {
                         let method = req.method;
                         let mut params = p;
-                        if matches!(method.as_str(), "delegate" | "wait" | "settled") {
+                        if method == "task_status"
+                            && role.as_deref() == Some("frontend")
+                            && !params["anchors"].is_array()
+                        {
+                            params["anchors"] = json!([]);
+                        }
+                        if matches!(
+                            method.as_str(),
+                            "delegate" | "wait" | "settled" | "task_status"
+                        ) {
                             if let Some((id, generation)) = &identity {
                                 params["worker_id"] = json!(id);
                                 params["generation"] = json!(generation);
