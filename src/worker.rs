@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha2::Sha256;
@@ -7,13 +7,14 @@ use std::{
     sync::Arc, time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, BufReader, Lines},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout, Command},
     sync::{mpsc, Mutex},
 };
 
 use crate::{
     db_actor::Db,
+    model_config::ModelConfig,
     pi::{pi_result, safe_error, Event, Messages},
 };
 
@@ -141,7 +142,14 @@ impl Supervisor {
             return Ok(());
         }
         let generation = started["generation"].as_i64().unwrap_or(1);
-        let mut child = self.worker_command(id, generation)?.spawn()?;
+        let role = started["role"]
+            .as_str()
+            .filter(|role| !role.is_empty())
+            .ok_or_else(|| anyhow!("start_task did not return a persisted role for task {id}"))?;
+        let config = ModelConfig::load(role)?;
+        let mut child = self
+            .worker_command(id, generation, role, &config)?
+            .spawn()?;
         let run = WorkerRun {
             id,
             generation,
@@ -161,6 +169,25 @@ impl Supervisor {
         .lines();
         let (sender, mut commands) = mpsc::unbounded_channel();
         self.workers.lock().await.insert(id.to_owned(), sender);
+        // Pi can silently clamp --thinking. Do not send any prompt until it confirms both values.
+        let startup = tokio::select! {
+            biased;
+            next = commands.recv() => match next {
+                Some(WorkerCommand::Cancel | WorkerCommand::Finish) => return Ok(()),
+                _ => bail!("unexpected worker command before startup completed"),
+            },
+            result = tokio::time::timeout(Duration::from_secs(10), worker_state(&mut input, &mut output)) => {
+                result.context("Pi timed out answering startup get_state").and_then(|state| state)
+            }
+        };
+        let state = match startup {
+            Ok(state) => state,
+            Err(error) => {
+                let stderr = run.stderr.lock().await.join(" | ");
+                bail!("{error}; Pi worker stderr: {stderr}");
+            }
+        };
+        verify_worker_config(&state, role, &config)?;
         let prompt = started["prompt"].as_str().unwrap_or_default().to_owned();
         let exit = self
             .drive_worker(
@@ -215,7 +242,13 @@ impl Supervisor {
         Ok(())
     }
 
-    fn worker_command(&self, id: &str, generation: i64) -> Result<Command> {
+    fn worker_command(
+        &self,
+        id: &str,
+        generation: i64,
+        role: &str,
+        config: &ModelConfig,
+    ) -> Result<Command> {
         let bridge = env::var_os("DOKANA_WORKER_EXTENSION")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
@@ -235,16 +268,18 @@ impl Supervisor {
             .arg("--no-themes")
             .arg("--no-context-files")
             .arg("--no-approve")
+            .arg("--model")
+            .arg(&config.model)
+            .arg("--thinking")
+            .arg(&config.thinking)
             .env("DOKANA_SOCKET", &self.socket)
             .env("DOKANA_TOKEN", worker_token(&self.token, id, generation)?)
             .env("DOKANA_WORKER_ID", id)
             .env("DOKANA_GENERATION", generation.to_string())
+            .env("DOKANA_ROLE", role)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        cmd.arg("--model").arg(
-            env::var_os("DOKANA_MODEL").unwrap_or_else(|| "kimi-coding/kimi-for-coding".into()),
-        );
         let parent_pid = unsafe { libc::getpid() };
         unsafe {
             cmd.as_std_mut().pre_exec(move || {
@@ -322,6 +357,46 @@ impl Supervisor {
     }
 }
 
+async fn worker_state(
+    input: &mut ChildStdin,
+    output: &mut Lines<BufReader<ChildStdout>>,
+) -> Result<Value> {
+    input
+        .write_all(b"{\"id\":\"dokana-startup\",\"type\":\"get_state\"}\n")
+        .await?;
+    while let Some(line) = output.next_line().await? {
+        let Ok(reply) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if reply["type"] == "response" && reply["id"] == "dokana-startup" {
+            ensure!(
+                reply["success"] == true,
+                "Pi rejected startup get_state: {}",
+                reply["error"]
+            );
+            return Ok(reply["data"].clone());
+        }
+    }
+    bail!("Pi exited before confirming startup configuration");
+}
+
+fn verify_worker_config(state: &Value, role: &str, config: &ModelConfig) -> Result<()> {
+    let model = state["model"]["provider"]
+        .as_str()
+        .zip(state["model"]["id"].as_str())
+        .map(|(provider, id)| format!("{provider}/{id}"));
+    let thinking = state["thinkingLevel"].as_str();
+    ensure!(
+        model.as_deref() == Some(&config.model) && thinking == Some(&config.thinking),
+        "Pi selected model={} thinking={} for role {role}; expected model={} thinking={}",
+        model.as_deref().unwrap_or("<missing>"),
+        thinking.unwrap_or("<missing>"),
+        config.model,
+        config.thinking
+    );
+    Ok(())
+}
+
 fn capture_stderr(child: &mut Child) -> Arc<Mutex<Vec<String>>> {
     let stderr_log = Arc::new(Mutex::new(Vec::new()));
     if let Some(stderr) = child.stderr.take() {
@@ -339,4 +414,21 @@ fn capture_stderr(child: &mut Child) -> Arc<Mutex<Vec<String>>> {
         });
     }
     stderr_log
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_silent_thinking_or_model_substitution() {
+        let config = ModelConfig {
+            model: "provider/exact".into(),
+            thinking: "max".into(),
+        };
+        let state = |id, thinking| json!({"model":{"provider":"provider","id":id},"thinkingLevel":thinking});
+        assert!(verify_worker_config(&state("exact", "max"), "oracle", &config).is_ok());
+        assert!(verify_worker_config(&state("exact", "high"), "oracle", &config).is_err());
+        assert!(verify_worker_config(&state("other", "max"), "oracle", &config).is_err());
+    }
 }

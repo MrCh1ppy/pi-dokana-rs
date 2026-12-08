@@ -1,12 +1,10 @@
 use anyhow::{anyhow, Result};
-use rusqlite::{params, Connection, Row, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 pub(crate) fn db_call(db: &mut Connection, method: &str, p: &Value) -> Result<Value> {
     match method {
-        "delegate" => delegate(db, p),
-        "authorize" => authorize(db, p),
         "authorized_call" => authorized_call(db, p),
         "start_task" => start_task(db, p),
         "validate_worker" => validate_worker(db, p),
@@ -23,7 +21,7 @@ pub(crate) fn db_call(db: &mut Connection, method: &str, p: &Value) -> Result<Va
     }
 }
 
-fn delegate(db: &Connection, p: &Value) -> Result<Value> {
+fn delegate(db: &Connection, p: &Value, role: &str) -> Result<Value> {
     let req = p["request_id"]
         .as_str()
         .ok_or_else(|| anyhow!("request_id required"))?;
@@ -31,39 +29,42 @@ fn delegate(db: &Connection, p: &Value) -> Result<Value> {
         .as_str()
         .ok_or_else(|| anyhow!("prompt required"))?;
     let owner = p["worker_id"].as_str();
-    let existing: Option<(String, Option<String>)> = db
+    let existing: Option<(String, Option<String>, Option<String>)> = db
         .query_row(
-            "SELECT id,owner_worker_id FROM tasks WHERE request_id=?",
+            "SELECT id,owner_worker_id,role FROM tasks WHERE request_id=?",
             [req],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
-        .ok();
-    if let Some((id, existing_owner)) = existing {
+        .optional()?;
+    if let Some((id, existing_owner, existing_role)) = existing {
         if existing_owner.as_deref() != owner {
             return Err(anyhow!("request_id belongs to another worker"));
         }
-        return Ok(json!({"task_id":id}));
+        if existing_role.as_deref() != Some(role) {
+            return Err(anyhow!(
+                "request_id already bound to a different or unknown role"
+            ));
+        }
+        return Ok(json!({"task_id":id,"created":false}));
     }
     let id = hex::encode(Sha256::digest(req.as_bytes()));
     db.execute(
-        "INSERT INTO tasks(id,request_id,prompt,status,anchor,owner_worker_id) VALUES(?,?,?,'queued',?,?)",
-        params![id, req, prompt, p["anchor"].as_str(),owner],
+        "INSERT INTO tasks(id,request_id,prompt,status,anchor,owner_worker_id,role) VALUES(?,?,?,'queued',?,?,?)",
+        params![id, req, prompt, p["anchor"].as_str(), owner, role],
     )?;
-    Ok(json!({"task_id":id}))
+    Ok(json!({"task_id":id,"created":true}))
 }
 
-fn authorize(db: &Connection, p: &Value) -> Result<Value> {
-    let role = p["role"].as_str().ok_or_else(|| anyhow!("role required"))?;
-    let method = p["method"]
-        .as_str()
-        .ok_or_else(|| anyhow!("method required"))?;
-    if role == "frontend" {
-        return Ok(
-            json!({"valid":matches!(method,"delegate"|"task_status"|"cancel"|"poll"|"ack")}),
-        );
+fn authorize(db: &Connection, peer: &str, method: &str, p: &Value) -> Result<bool> {
+    if peer == "frontend" {
+        return Ok(match method {
+            "delegate" => p["role"] == "alfred",
+            "task_status" | "cancel" | "poll" | "ack" => true,
+            _ => false,
+        });
     }
-    if role != "worker" {
-        return Ok(json!({"valid":false}));
+    if peer != "worker" {
+        return Ok(false);
     }
     let id = p["worker_id"]
         .as_str()
@@ -72,10 +73,27 @@ fn authorize(db: &Connection, p: &Value) -> Result<Value> {
         .as_i64()
         .ok_or_else(|| anyhow!("generation required"))?;
     if !is_worker_active(db, id, generation)? {
-        return Ok(json!({"valid":false}));
+        return Ok(false);
     }
     let valid = match method {
-        "delegate" | "settled" => true,
+        "delegate" => {
+            matches!(
+                p["role"].as_str(),
+                Some(
+                    "explorer"
+                        | "oracle"
+                        | "low-worker"
+                        | "medium-worker"
+                        | "deep-worker"
+                        | "frontend-worker"
+                )
+            ) && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=? AND role='alfred')",
+                [id],
+                |r| r.get(0),
+            )?
+        }
+        "settled" => true,
         "wait" => {
             if let Some(req) = p["request_id"].as_str() {
                 db.query_row(
@@ -102,28 +120,51 @@ fn authorize(db: &Connection, p: &Value) -> Result<Value> {
         )?,
         _ => false,
     };
-    Ok(json!({"valid":valid}))
+    Ok(valid)
 }
 
 fn authorized_call(db: &mut Connection, p: &Value) -> Result<Value> {
     let method = p["method"]
         .as_str()
         .ok_or_else(|| anyhow!("method required"))?;
-    let params = &p["params"];
-    let mut auth = params.clone();
-    auth["role"] = p["role"].clone();
-    auth["method"] = json!(method);
+    let peer = p["role"]
+        .as_str()
+        .ok_or_else(|| anyhow!("connection role required"))?;
+    let mut params = match &p["params"] {
+        Value::Null => json!({}),
+        params if params.is_object() => params.clone(),
+        _ => return Err(anyhow!("params must be an object")),
+    };
+    // The envelope is supplied by the authenticated connection, never by RPC params.
     for key in ["worker_id", "generation"] {
-        if let Some(value) = p.get(key) {
-            auth[key] = value.clone();
-        }
+        params[key] = if peer == "worker" {
+            p[key].clone()
+        } else {
+            Value::Null
+        };
     }
-    if authorize(db, &auth)?["valid"] != true {
+    if peer == "frontend" && method == "task_status" && !params["anchors"].is_array() {
+        params["anchors"] = json!([]);
+    }
+    let target_role = if method == "delegate" {
+        Some(
+            params["role"]
+                .as_str()
+                .ok_or_else(|| anyhow!("delegate requires a string role"))?,
+        )
+    } else {
+        None
+    };
+    if !authorize(db, peer, method, &params)? {
         return Err(anyhow!(
             "method not authorized for this connection role or generation"
         ));
     }
-    db_call(db, method, params)
+    if let Some(role) = target_role {
+        delegate(db, &params, role)
+    } else {
+        db_call(db, method, &params)
+    }
 }
 
 fn start_task(db: &mut Connection, p: &Value) -> Result<Value> {
@@ -131,17 +172,20 @@ fn start_task(db: &mut Connection, p: &Value) -> Result<Value> {
         .as_str()
         .ok_or_else(|| anyhow!("task_id required"))?;
     let tx = db.transaction()?;
-    let row: Option<(String, String)> = tx
-        .query_row("SELECT prompt,status FROM tasks WHERE id=?", [id], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .ok();
-    let Some((prompt, status)) = row else {
+    let row: Option<(String, String, Option<String>)> = tx
+        .query_row(
+            "SELECT prompt,status,role FROM tasks WHERE id=?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((prompt, status, role)) = row else {
         return Err(anyhow!("task not found"));
     };
     if status != "queued" {
         return Ok(json!({"started":false}));
     }
+    let role = role.ok_or_else(|| anyhow!("task has no recorded role"))?;
     tx.execute(
         "UPDATE tasks SET status='running',generation=generation+1 WHERE id=? AND status='queued'",
         [id],
@@ -150,7 +194,7 @@ fn start_task(db: &mut Connection, p: &Value) -> Result<Value> {
         r.get(0)
     })?;
     tx.commit()?;
-    Ok(json!({"started":true,"task_id":id,"prompt":prompt,"generation":generation}))
+    Ok(json!({"started":true,"task_id":id,"prompt":prompt,"generation":generation,"role":role}))
 }
 
 fn validate_worker(db: &Connection, p: &Value) -> Result<Value> {
@@ -167,17 +211,19 @@ fn task_runtime(db: &Connection, p: &Value) -> Result<Value> {
     let id = p["task_id"]
         .as_str()
         .ok_or_else(|| anyhow!("task_id required"))?;
-    let row: Option<(String, Option<String>, i64)> = db
+    let row: Option<(String, Option<String>, i64, Option<String>)> = db
         .query_row(
-            "SELECT status,wait_request_id,generation FROM tasks WHERE id=?",
+            "SELECT status,wait_request_id,generation,role FROM tasks WHERE id=?",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
-        .ok();
-    let Some((status, wait_request_id, generation)) = row else {
+        .optional()?;
+    let Some((status, wait_request_id, generation, role)) = row else {
         return Err(anyhow!("task not found"));
     };
-    Ok(json!({"status":status,"wait_request_id":wait_request_id,"generation":generation}))
+    Ok(
+        json!({"status":status,"wait_request_id":wait_request_id,"generation":generation,"role":role}),
+    )
 }
 
 fn task_status(db: &Connection, p: &Value) -> Result<Value> {

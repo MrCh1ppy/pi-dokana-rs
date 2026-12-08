@@ -1,13 +1,32 @@
-import { closeSync, fsyncSync, openSync } from "node:fs";
+import { closeSync, fsyncSync, openSync, readFileSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { createInterface } from "node:readline";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-export const delegateTool = {
-  name: "delegate", label: "Delegate",
-  parameters: Type.Object({ prompt: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
-};
+export const ALFRED_TARGET = ["alfred"] as const;
+export const READ_ONLY_ROLES = ["explorer", "oracle"] as const;
+export const WRITE_ROLES = ["low-worker", "medium-worker", "deep-worker", "frontend-worker"] as const;
+export const SPECIALIST_ROLES = [...READ_ONLY_ROLES, ...WRITE_ROLES] as const;
+const WORKER_ROLES = [...ALFRED_TARGET, ...SPECIALIST_ROLES] as const;
+type Role = "jester" | typeof WORKER_ROLES[number];
+
+export function workerRole(value: unknown) {
+  return WORKER_ROLES.find((role) => role === value);
+}
+
+export function delegateTool(roles: readonly string[]) {
+  return {
+    name: "delegate", label: "Delegate",
+    parameters: Type.Object({ role: Type.Union(roles.map((role) => Type.Literal(role))),
+      prompt: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+  };
+}
+export function delegation(roles: readonly string[], input: { role: unknown; prompt: unknown }) {
+  const role = text(input.role, "role");
+  if (!roles.includes(role)) throw new Error(`Dokana: delegate role must be one of ${roles.join(", ")}`);
+  return { role, prompt: text(input.prompt, "prompt").trim() };
+}
 export const statusTool = {
   name: "task_status", label: "Task status",
   parameters: Type.Object({ task_id: Type.Optional(Type.String({ minLength: 1 })) }, { additionalProperties: false }),
@@ -59,20 +78,51 @@ export function syncHistory(ctx: ExtensionContext) {
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
-export function lockRole(pi: ExtensionAPI, tools: string[], prompt: string) {
-  const lock = () => pi.setActiveTools(tools);
-  pi.on("session_start", lock);
+export function lockRole(pi: ExtensionAPI, tools: string[], role: Role | undefined,
+  start?: (ctx: ExtensionContext) => Promise<void>) {
+  let prompt: string | undefined;
+  const lock = () => pi.setActiveTools(prompt === undefined ? [] : tools);
+  pi.on("session_start", async (_event, ctx) => {
+    prompt = undefined;
+    try {
+      lock();
+      if (!role) throw new Error("Dokana: invalid or missing DOKANA_ROLE");
+      const system = text(readFileSync(new URL(`../prompts/${role}.md`, import.meta.url), "utf8"), `${role} prompt`);
+      await start?.(ctx);
+      prompt = system;
+      lock();
+    } catch (error) {
+      // Pi reports handler errors but does not stop the session on throw alone.
+      prompt = undefined;
+      ctx.ui.notify(String(error), "error");
+      ctx.shutdown();
+      throw error;
+    }
+  });
   pi.on("session_tree", lock);
-  pi.on("before_agent_start", (event) => {
+  pi.on("input", () => prompt === undefined ? { action: "handled" } : undefined);
+  const blockInactive = () => prompt === undefined ? { cancel: true } : undefined;
+  pi.on("session_before_compact", blockInactive);
+  pi.on("session_before_tree", blockInactive);
+  pi.on("before_agent_start", (event, ctx) => {
+    if (prompt === undefined) {
+      ctx.abort();
+      return;
+    }
     lock();
     event.systemPromptOptions.selectedTools = pi.getActiveTools();
     return { systemPrompt: prompt };
   });
   pi.on("tool_call", (event) => {
-    if (event.parentToolCallId || !tools.includes(event.toolName)) {
+    if (prompt === undefined || event.parentToolCallId || !tools.includes(event.toolName)) {
       return { block: true, reason: "Tool is not permitted in this Dokana role" };
     }
   });
+  if (role !== "jester" && !tools.includes("bash")) {
+    pi.on("user_bash", () => ({ result: {
+      output: "Bash is not permitted in this Dokana role", exitCode: 1, cancelled: false, truncated: false,
+    } }));
+  }
 }
 
 export type Peer = { socket: string; token: string } & (

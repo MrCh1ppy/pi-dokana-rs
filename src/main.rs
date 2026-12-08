@@ -3,6 +3,7 @@ use std::{env, path::PathBuf};
 
 mod daemon;
 mod db_actor;
+mod model_config;
 mod pi;
 mod protocol;
 mod store;
@@ -15,6 +16,17 @@ mod tests;
 async fn main() -> Result<()> {
     let mut a = env::args().skip(1);
     match a.next().as_deref() {
+        Some("model-config") => {
+            let role = match (a.next(), a.next()) {
+                (Some(role), None) if !role.is_empty() => role,
+                _ => return Err(anyhow!("usage: dokana-engine model-config ROLE")),
+            };
+            println!(
+                "{}",
+                serde_json::to_string(&model_config::ModelConfig::load(&role)?)?
+            );
+            Ok(())
+        }
         Some("serve") => {
             let mut cwd = None;
             let mut session = None;
@@ -32,7 +44,7 @@ async fn main() -> Result<()> {
             .await
         }
         _ => Err(anyhow!(
-            "usage: dokana-engine serve --cwd PATH --session ID"
+            "usage: dokana-engine serve --cwd PATH --session ID | model-config ROLE"
         )),
     }
 }

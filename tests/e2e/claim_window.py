@@ -137,19 +137,20 @@ def main():
         raise SystemExit(f"engine not found: {engine}")
 
     parent = "e2e-claim-parent"
-    child = run.Gate("e2e-claim-child")
+    child = run.Gate("e2e-claim-child", "oracle")
     receipt = {}
     parent_pids = []
 
-    def reply(request, port):
+    def reply(request, pid):
         messages, users, tools = run.split_messages(request)
         if users[0] == child.job:
-            return child.reply(port)
+            return child.reply(request, pid)
         if users[0] != parent:
             return run.frontend_reply(messages, users, tools)
-        parent_pids.append(run.model_pid(port))
+        assert request["model"] == run.role_model("alfred"), request["model"]
+        parent_pids.append(pid)
         if len(parent_pids) == 1:
-            return run.tool("claim-child", "delegate", prompt=child.job)
+            return run.tool("claim-child", "delegate", role=child.role, prompt=child.job)
         last = messages[-1]
         if len(parent_pids) == 2:
             assert parent_pids[1] == parent_pids[0], parent_pids

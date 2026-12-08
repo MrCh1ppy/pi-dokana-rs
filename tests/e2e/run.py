@@ -23,6 +23,14 @@ import time
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 PROVIDER, MODEL = "e2e-local", "scripted"
+READ_ONLY = ("explorer", "oracle")
+WRITABLE = ("low-worker", "medium-worker", "deep-worker", "frontend-worker")
+SPECIALISTS = (*READ_ONLY, *WRITABLE)
+THINKING = {"jester": "high", "alfred": "medium", **dict.fromkeys(READ_ONLY, "low"),
+            **dict.fromkeys(WRITABLE, "high")}
+READ_TOOLS = {"read", "grep", "find", "ls"}
+ROLE_TOOLS = {"jester": {"delegate", "task_status", "cancel"}, "alfred": {"delegate", "wait"},
+              **dict.fromkeys(READ_ONLY, READ_TOOLS), **dict.fromkeys(WRITABLE, READ_TOOLS | {"bash", "edit", "write"})}
 TIMEOUT = 20
 FRONTEND = REPO / "extensions/frontend.ts"
 BRIDGE = REPO / "extensions/worker-bridge.ts"
@@ -108,6 +116,23 @@ def model_pid(port):
     return until(f"model TCP client port {port} owned by an E2E descendant", owner, timeout=2)
 
 
+def process_env(pid):
+    return dict(item.split("=", 1) for item in os.fsdecode(Path(f"/proc/{pid}/environ").read_bytes()).split("\0")
+                if "=" in item)
+
+
+def role_model(role):
+    return f"{MODEL}-{role}"
+
+
+def check_role(request, role):
+    assert role in THINKING, f"unexpected DOKANA_ROLE: {role!r}"
+    assert request["model"] == role_model(role), (role, request["model"])
+    assert request.get("reasoning_effort") == THINKING[role], (role, request.get("reasoning_effort"))
+    tools = {t["function"]["name"] for t in request.get("tools", [])}
+    assert tools == ROLE_TOOLS[role], (role, tools)
+
+
 def tool(call_id, name, **args):
     return {"tool_calls": [{"index": 0, "id": call_id, "type": "function",
                              "function": {"name": name, "arguments": json.dumps(args)}}]}
@@ -130,7 +155,6 @@ def model_server(reply):
             try:
                 assert self.path == "/v1/chat/completions", self.path
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                assert request["model"] == MODEL, request["model"]
                 answer = reply(request, self.client_address[1])
                 if isinstance(answer, ProviderError):
                     body = json.dumps({"error": {"message": answer.message, "type": "invalid_request_error"}}).encode()
@@ -150,7 +174,7 @@ def model_server(reply):
                 self.end_headers()
                 for chunk, reason in [*((d, None) for d in deltas), ({}, finish)]:
                     data = {"id": "completion-e2e", "object": "chat.completion.chunk", "created": 1,
-                            "model": MODEL, "choices": [{"index": 0, "delta": chunk, "finish_reason": reason}]}
+                            "model": request["model"], "choices": [{"index": 0, "delta": chunk, "finish_reason": reason}]}
                     self.wfile.write(f"data: {json.dumps(data)}\n\n".encode())
                 self.wfile.write(b"data: [DONE]\n\n")
             except (BrokenPipeError, ConnectionResetError):
@@ -273,8 +297,18 @@ class Pi:
 
 @contextmanager
 def launch(binary, reply, extensions, engine=None):
+    def checked_reply(request, port):
+        pid = model_pid(port)
+        if engine:
+            role = "jester" if pid == child.proc.pid else process_env(pid).get("DOKANA_ROLE")
+            assert role != "jester" or pid == child.proc.pid, pid
+            check_role(request, role)
+        else:
+            assert request["model"] == MODEL, request["model"]
+        return reply(request, pid)
+
     # A long temp path can put a session's hashed UDS path over sun_path's limit.
-    with tempfile.TemporaryDirectory(prefix="dk-", dir="/tmp") as temp, model_server(reply) as (url, errors):
+    with tempfile.TemporaryDirectory(prefix="dk-", dir="/tmp") as temp, model_server(checked_reply) as (url, errors):
         root = Path(temp)
         for d in ("home", "agent", "sessions", "cwd", "tmp", "bin", "r", "s"):
             (root / d).mkdir(mode=0o700)
@@ -283,19 +317,28 @@ def launch(binary, reply, extensions, engine=None):
                "TMPDIR": str(root / "tmp"), "XDG_RUNTIME_DIR": str(root / "r"), "XDG_STATE_HOME": str(root / "s"),
                "PI_CODING_AGENT_DIR": str(root / "agent"), "PI_CODING_AGENT_SESSION_DIR": str(root / "sessions"),
                "PI_OFFLINE": "1", "JITI_FS_CACHE": "0", "NO_PROXY": "127.0.0.1,localhost"}
+        models = [(MODEL, False)]
         if engine:
             env["DOKANA_ENGINE"] = str(engine)
             env["DOKANA_PI"] = binary
-            env["DOKANA_MODEL"] = f"{PROVIDER}/{MODEL}"
+            config = root / "home/.pi/agent/pi-dokana.toml"
+            config.parent.mkdir(mode=0o700, parents=True)
+            config.write_text("\n".join(f'[agents.{role}]\nmodel = "{PROVIDER}/{role_model(role)}"\n'
+                                        f'thinking = "{thinking}"\n' for role, thinking in THINKING.items()))
+            models.extend((role_model(role), True) for role in THINKING)
         (root / "agent/models.json").write_text(json.dumps({"providers": {PROVIDER: {
             "baseUrl": url, "api": "openai-completions", "apiKey": "local-placeholder",
-            "models": [{"id": MODEL, "name": MODEL, "reasoning": False, "contextWindow": 64000, "maxTokens": 1024}],
+            "models": [{"id": model, "name": model, "reasoning": reasoning, "contextWindow": 64000, "maxTokens": 1024}
+                       for model, reasoning in models],
         }}}))
         child = Pi(binary, root / "cwd", env, errors, extensions)
         child.cwd, child.env = root / "cwd", env
         try:
             state = child.rpc("get_state")
             assert state["model"]["baseUrl"] == url, state
+            if engine:
+                assert (state["model"]["provider"], state["model"]["id"], state["thinkingLevel"]) == (
+                    PROVIDER, role_model("jester"), THINKING["jester"]), (state, child.diagnostics())
             assert Path(state["sessionFile"]).is_relative_to(root), state
             child.session_id = state["sessionId"]
             yield child
@@ -306,11 +349,11 @@ def launch(binary, reply, extensions, engine=None):
 
 
 def smoke(binary):
-    def reply(request, port):
+    def reply(request, pid):
         messages = request["messages"]
         assert text(next(m for m in messages if m["role"] == "user")) == "e2e smoke"
         assert "e2e_echo" in {t["function"]["name"] for t in request["tools"]}
-        assert model_pid(port) == pi.proc.pid
+        assert pid == pi.proc.pid
         if text(messages[-1]) in ("smoke left", "smoke right"):
             return "answered " + text(messages[-1])
         if messages[-1]["role"] != "tool":
@@ -340,7 +383,7 @@ def smoke(binary):
 
 
 @contextmanager
-def observe(pi):
+def observe(pi, worker=None):
     # `serve` discovers the original frontend scope, restarting it if necessary.
     out = subprocess.check_output([pi.env["DOKANA_ENGINE"], "serve", "--cwd", pi.cwd,
                                    "--session", pi.session_id], cwd=pi.cwd, env=pi.env, text=True, timeout=10)
@@ -370,20 +413,29 @@ def observe(pi):
                 assert "result" in envelope and "error" not in envelope, envelope
                 return envelope["result"]
 
-            assert rpc("hello", role="frontend", token=endpoint["token"])["ok"] is True
+            if worker is None:
+                hello = {"role": "frontend", "token": endpoint["token"]}
+            else:
+                env = process_env(worker)  # Only an engine-launched worker belonging to this test.
+                assert env["DOKANA_SOCKET"] == endpoint["socket"]
+                hello = {"role": "worker", **{key: env[f"DOKANA_{key.upper()}"]
+                                             for key in ("token", "worker_id", "generation")}}
+            assert rpc("hello", **hello)["ok"] is True
             yield rpc, daemon_pid
 
 
 class Gate:
-    def __init__(self, job):
+    def __init__(self, job, role="alfred"):
         self.job = job
+        self.role = role
         self.marker = f"e2e-result-{job}"
         self.pid = None
         self.release = Event()
 
-    def reply(self, port):
+    def reply(self, request, pid):
         assert self.pid is None, f"duplicate worker prompt: {self.job}"
-        self.pid = model_pid(port)
+        assert request["model"] == role_model(self.role), (self.job, request["model"])
+        self.pid = pid
         assert self.release.wait(2 * TIMEOUT), f"gate not released: {self.job}"
         return self.marker
 
@@ -408,7 +460,7 @@ def frontend_reply(messages, users, tools):
     if latest.startswith("e2e-submit "):
         assert "delegate" in tools, tools
         job = latest.split()[1]
-        return tool(f"e2e_{job}", "delegate", prompt=job)
+        return tool(f"e2e_{job}", "delegate", role="alfred", prompt=job)
     if latest.startswith("e2e-control "):
         return f"answered {latest}"
     if "e2e-result-" in latest:
@@ -439,6 +491,120 @@ def completed(pi, rpc, task, marker):
     return until(f"task {task} completed with {marker}", check, pi.diagnostics)
 
 
+def saved_tool_result(pi, call_id):
+    for path in Path(pi.env["PI_CODING_AGENT_SESSION_DIR"]).rglob("*.jsonl"):
+        for line in path.read_text().splitlines():
+            try:
+                msg = json.loads(line).get("message", {})
+            except json.JSONDecodeError:
+                continue  # Pi may still be appending the last line.
+            if msg.get("role") == "toolResult" and msg.get("toolCallId") == call_id:
+                return msg
+
+
+def roles(binary, engine):
+    parent, final = "e2e-roles-parent", "e2e-result-roles"
+    prompts = {f"e2e-assignment-{role}": role for role in SPECIALISTS}
+    authorization_error = "method not authorized for this connection role or generation"
+    receipts = {}
+
+    def check_result(last, call_id, *, denied=False):
+        assert last.get("tool_call_id") == call_id, last
+        msg = until(f"saved Pi tool result {call_id}", lambda: saved_tool_result(pi, call_id), pi.diagnostics)
+        assert msg["isError"] is denied, msg
+
+    def delegate(role):
+        return tool(f"delegate_{role}", "delegate", role=role, prompt=f"e2e-assignment-{role}")
+
+    def reply(request, pid):
+        messages, users, tools = split_messages(request)
+        last = messages[-1]
+        call_id = last.get("tool_call_id")
+        if pid == pi.proc.pid:
+            if last["role"] == "user" and users[-1] == "e2e-direct-specialist":
+                return tool("direct_specialist", "delegate", role="explorer", prompt="forbidden direct assignment")
+            if last["role"] == "user" and users[-1] == "e2e-missing-role":
+                return tool("missing_role", "delegate", prompt="forbidden role-less assignment")
+            return frontend_reply(messages, users, tools)
+
+        if users[0] == parent:
+            assert request["model"] == role_model("alfred"), request["model"]
+            if call_id is None:
+                assert users == [parent], users
+                return tool("alfred_recurse", "delegate", role="alfred", prompt="forbidden recursion")
+            if call_id == "alfred_recurse":
+                check_result(last, call_id, denied=True)
+                with observe(pi, worker=pid) as (rpc, _):
+                    rpc("delegate", role="jester", prompt="forbidden upward assignment",
+                        request_id="upward_rpc", error=authorization_error)
+                return delegate(SPECIALISTS[0])
+            action, role = call_id.split("_", 1)
+            check_result(last, call_id)
+            body = json.loads(text(last))
+            marker = f"e2e-specialist-result-{role}"
+            if action == "delegate":
+                receipts[role] = body
+
+                def ready():
+                    with journal(pi) as db:
+                        (status,) = db.execute("SELECT status FROM tasks WHERE id=?", (body["task_id"],)).fetchone()
+                    assert status in ("queued", "running", "completed"), (role, status)
+                    return True if status == "completed" else None
+
+                until(f"{role} completed before Alfred waits", ready, pi.diagnostics)
+                return tool(f"wait_{role}", "wait", request_id=body["request_id"])
+            assert action == "wait", call_id
+            assert (body["task_id"], body["status"], body["result"]) == (
+                receipts[role]["task_id"], "completed", marker), body
+            next_index = SPECIALISTS.index(role) + 1
+            return delegate(SPECIALISTS[next_index]) if next_index < len(SPECIALISTS) else final
+
+        role = prompts[users[0]]
+        assert request["model"] == role_model(role), (role, request["model"])
+        if role == "explorer":
+            if call_id is None:
+                with observe(pi, worker=pid) as (rpc, _):
+                    rpc("delegate", role="oracle", prompt="forbidden nested assignment",
+                        request_id="specialist_rpc", error=authorization_error)
+                return tool("explorer_write", "write", path=str(denied_file), content="must not be written")
+            if call_id == "explorer_write":
+                check_result(last, call_id, denied=True)
+                return tool("explorer_delegate", "delegate", role="oracle", prompt="forbidden nested assignment")
+            if call_id == "explorer_delegate":
+                check_result(last, call_id, denied=True)
+                return tool("explorer_read", "read", path=str(read_file))
+            check_result(last, "explorer_read")
+            assert "e2e-readable-fixture" in text(last), last
+        if role == "low-worker":
+            if call_id is None:
+                return tool("low_write", "write", path=str(written_file), content="e2e-writable-fixture\n")
+            check_result(last, "low_write")
+        return f"e2e-specialist-result-{role}"
+
+    with launch(binary, reply, [FRONTEND], engine) as pi:
+        read_file, denied_file, written_file = (pi.cwd / name for name in ("read.txt", "denied.txt", "written.txt"))
+        read_file.write_text("e2e-readable-fixture\n")
+        for case in ("direct-specialist", "missing-role"):
+            start = pi.prompt(f"e2e-{case}")
+            event = pi.wait(case, lambda e: e.get("type") == "tool_execution_end" and e.get("toolName") == "delegate",
+                            start)
+            assert event["isError"], event
+            pi.settled(start)
+        with observe(pi) as (rpc, _):
+            rpc("delegate", role="explorer", prompt="forbidden direct assignment",
+                request_id="direct_rpc", error=authorization_error)
+            parent_id = pi.submit(parent)
+            pi.delivery(final, parent_id)
+            until("role results ACKed", lambda: True if rpc("poll") == {"empty": True} else None, pi.diagnostics)
+        assert not denied_file.exists(), denied_file
+        assert written_file.read_text() == "e2e-writable-fixture\n"
+        with journal(pi) as db:
+            actual = set(db.execute("SELECT id,role,owner_worker_id,status FROM tasks"))
+        assert actual == {(parent_id, "alfred", None, "completed"),
+                          *((receipts[role]["task_id"], role, parent_id, "completed") for role in SPECIALISTS)}, actual
+    print("PASS Jester → Alfred → six specialists: role models, tool permissions, delegation denials and task ownership")
+
+
 def result_frames(binary, engine):
     expected = "Final report: check A passed.\nCheck B passed."
     rejected = "E2E provider rejected the worker prompt"
@@ -449,13 +615,13 @@ def result_frames(binary, engine):
     }
     worker_pids = {}
 
-    def reply(request, port):
+    def reply(request, pid):
         messages, users, tools = split_messages(request)
         if users[0] in replies:
             job = users[0]
             assert job not in worker_pids, f"unexpected extra model request for {job}"
-            worker_pids[job] = model_pid(port)
-            assert worker_pids[job] != pi.proc.pid
+            worker_pids[job] = pid
+            assert pid != pi.proc.pid and request["model"] == role_model("alfred")
             return replies[job]
         if users[-1].startswith("Task ") and messages[-1]["role"] == "user":
             return "e2e foreground saw terminal delivery"
@@ -533,11 +699,11 @@ def result_frames(binary, engine):
 def concurrent(binary, engine):
     a, b = Gate("e2e-job-a"), Gate("e2e-job-b")
 
-    def reply(request, port):
+    def reply(request, pid):
         messages, users, tools = split_messages(request)
         for gate in (a, b):
             if users[0] == gate.job:
-                return gate.reply(port)
+                return gate.reply(request, pid)
         return frontend_reply(messages, users, tools)
 
     with launch(binary, reply, [FRONTEND], engine) as pi:
@@ -561,22 +727,22 @@ def concurrent(binary, engine):
 
 def hot_wait(binary, engine):
     parent = "e2e-job-parent"
-    child = Gate("e2e-job-child")
+    child = Gate("e2e-job-child", "explorer")
     parent_result = "e2e-result-parent"
     parent_pids = []
     receipt = {}
 
-    def reply(request, port):
+    def reply(request, pid):
         messages, users, tools = split_messages(request)
         if users[0] == child.job:
-            return child.reply(port)
+            return child.reply(request, pid)
         if users[0] != parent:
             return frontend_reply(messages, users, tools)
-        pid = model_pid(port)
+        assert request["model"] == role_model("alfred"), request["model"]
         parent_pids.append(pid)
         if len(parent_pids) == 1:
             assert users == [parent] and "delegate" in tools, request
-            return tool("e2e_child", "delegate", prompt=child.job)
+            return tool("e2e_child", "delegate", role=child.role, prompt=child.job)
         assert pid == parent_pids[0], f"parent did not stay hot: {parent_pids}"
         last = messages[-1]
         if len(parent_pids) == 2:
@@ -598,17 +764,12 @@ def hot_wait(binary, engine):
     def pending_wait(pi):
         # Observe the real worker transcript before opening the child's gate. A
         # model request for `wait` alone doesn't prove that Pi executed it.
-        for file in Path(pi.env["PI_CODING_AGENT_SESSION_DIR"]).rglob("*.jsonl"):
-            for line in file.read_text().splitlines():
-                try:
-                    msg = json.loads(line).get("message", {})
-                except json.JSONDecodeError:
-                    continue  # Pi may still be appending the last line.
-                if msg.get("role") == "toolResult" and msg.get("toolCallId") == "e2e_wait_pending":
-                    assert msg.get("toolName") == "wait" and not msg.get("isError"), msg
-                    body = json.loads(text(msg))
-                    assert body.get("waiting") is True and body.get("terminate") is True, msg
-                    return msg
+        msg = saved_tool_result(pi, "e2e_wait_pending")
+        if msg:
+            assert msg.get("toolName") == "wait" and not msg.get("isError"), msg
+            body = json.loads(text(msg))
+            assert body.get("waiting") is True and body.get("terminate") is True, msg
+        return msg
 
     with launch(binary, reply, [FRONTEND], engine) as pi:
         try:
@@ -628,7 +789,7 @@ def hot_wait(binary, engine):
 
 def two_child_wait(binary, engine):
     parent, result = "e2e-job-two-child-parent", "e2e-result-two-child-parent"
-    a, b = Gate("e2e-job-two-child-a"), Gate("e2e-job-two-child-b")
+    a, b = Gate("e2e-job-two-child-a", "explorer"), Gate("e2e-job-two-child-b", "low-worker")
     can_wait_a, can_receive_b = Event(), Event()
     receipts, received, wake, parent_pids = {}, {}, [], []
 
@@ -642,57 +803,52 @@ def two_child_wait(binary, engine):
         assert event["result"] == child.marker, event
         received[child] = event["event_id"]
 
-    def reply(request, port):
+    def reply(request, pid):
         messages, users, tools = split_messages(request)
         if users[0] in (a.job, b.job):
-            return (a if users[0] == a.job else b).reply(port)
+            return (a if users[0] == a.job else b).reply(request, pid)
         if users[0] != parent:
             return frontend_reply(messages, users, tools)
-        pid = model_pid(port)
+        assert request["model"] == role_model("alfred"), request["model"]
         parent_pids.append(pid)
         step, last = len(parent_pids), messages[-1]
-        assert pid == parent_pids[0] and {"delegate", "task_status", "wait"} <= tools, (parent_pids, tools)
-        if step <= 5:
+        assert pid == parent_pids[0], parent_pids
+        if step <= 4:
             assert users == [parent], (step, users)
         if step == 1:
-            return tool("two_delegate_a", "delegate", prompt=a.job)
+            return tool("two_delegate_a", "delegate", role=a.role, prompt=a.job)
         if step == 2:
             receipts[a] = take(last, "two_delegate_a")
-            return tool("two_status_direct", "task_status")
-        if step == 3:
-            assert last.get("tool_call_id") == "two_status_direct", last
-            status = json.loads(text(last))
+            # Alfred has no task_status tool; observe the same scoped summary via its engine peer.
+            a.started(pi)
+            with observe(pi, worker=pid) as (rpc, _):
+                status = rpc("task_status")
             assert status == {"running_count": 1, "pending_events": 0,
                               "tasks": [{"task_id": receipts[a]["task_id"], "status": "running"}]}, status
-            return tool("two_delegate_b", "delegate", prompt=b.job)
-        if step == 4:
+            return tool("two_delegate_b", "delegate", role=b.role, prompt=b.job)
+        if step == 3:
             receipts[b] = take(last, "two_delegate_b")
             assert can_wait_a.wait(2 * TIMEOUT), "A was not observed completed before the first wait"
             return tool("two_wait_a", "wait", request_id=receipts[a]["request_id"])
-        if step == 5:
+        if step == 4:
             take_event(last, "two_wait_a", a)
             return tool("two_wait_b_pending", "wait", request_id=receipts[b]["request_id"])
-        if step == 6:
+        if step == 5:
             assert b.release.is_set(), "parent woke while B was still gated"
             assert last["role"] == "user" and users == [parent, text(last)] and users[-1] != parent, messages
             wake.append(users[-1])
             assert can_receive_b.wait(2 * TIMEOUT), "B claim was not observed before the resumed wait"
             return tool("two_wait_b_ready", "wait", request_id=receipts[b]["request_id"])
-        assert step == 7 and users == [parent, *wake], (step, users)
+        assert step == 6 and users == [parent, *wake], (step, users)
         take_event(last, "two_wait_b_ready", b)
         return result
 
     def pending_b(pi):
-        for file in Path(pi.env["PI_CODING_AGENT_SESSION_DIR"]).rglob("*.jsonl"):
-            for line in file.read_text().splitlines():
-                try:
-                    msg = json.loads(line).get("message", {})
-                except json.JSONDecodeError:
-                    continue  # Pi may be appending the last line.
-                if msg.get("toolCallId") == "two_wait_b_pending" and msg.get("role") == "toolResult":
-                    assert msg.get("toolName") == "wait" and not msg.get("isError"), msg
-                    assert json.loads(text(msg)) == {"waiting": True, "terminate": True}, msg
-                    return msg
+        msg = saved_tool_result(pi, "two_wait_b_pending")
+        if msg:
+            assert msg.get("toolName") == "wait" and not msg.get("isError"), msg
+            assert json.loads(text(msg)) == {"waiting": True, "terminate": True}, msg
+        return msg
 
     with launch(binary, reply, [FRONTEND], engine) as pi:
         try:
@@ -724,7 +880,7 @@ def two_child_wait(binary, engine):
                     until("parent settled waiting for B", lambda: True if db.execute(
                         "SELECT status,wait_request_id,settled FROM tasks WHERE id=?", (parent_id,)
                     ).fetchone() == ("waiting", b_req, 1) else None, pi.diagnostics)
-                    assert received == {a: a_row[0]} and len(parent_pids) == 5 and not wake, (received, wake, parent_pids)
+                    assert received == {a: a_row[0]} and len(parent_pids) == 4 and not wake, (received, wake, parent_pids)
                     assert events() == [a_done], events()
 
                     start = len(pi.events)
@@ -741,7 +897,7 @@ def two_child_wait(binary, engine):
                     until("all events acked", lambda: True if rpc("poll") == {"empty": True} else None,
                           pi.diagnostics)
                     no_worker_processes(pi)
-                    assert len(parent_pids) == 7 and len(wake) == 1, (parent_pids, wake)
+                    assert len(parent_pids) == 6 and len(wake) == 1, (parent_pids, wake)
         finally:
             a.release.set()
             b.release.set()
@@ -757,7 +913,7 @@ def branch(binary, engine):
     sibling = Gate("e2e-job-branch-sibling")
     busy_started, busy_release = Event(), Event()
 
-    def reply(request, port):
+    def reply(request, pid):
         messages, users, tools = split_messages(request)
         if users[-1] == "e2e-branch-busy":
             busy_started.set()
@@ -765,7 +921,7 @@ def branch(binary, engine):
             return "e2e branch busy turn finished"
         for gate in (owner, sibling):
             if users[0] == gate.job:
-                return gate.reply(port)
+                return gate.reply(request, pid)
             if gate.marker in users[-1]:
                 assert f"e2e-submit {gate.job}" in users, ("result escaped its branch", users)
         latest = users[-1].split()
@@ -892,12 +1048,12 @@ def interrupted_worker(binary, engine, name):
     blocked = Gate(f"e2e-job-{name}")
     fresh = "e2e-job-after-restart"
 
-    def reply(request, port):
+    def reply(request, pid):
         messages, users, tools = split_messages(request)
         if users[0] == blocked.job:
-            return blocked.reply(port)  # Any second invocation, even after restart, is an error.
+            return blocked.reply(request, pid)  # Any second invocation, even after restart, is an error.
         if users[0] == fresh:
-            assert model_pid(port) != pi.proc.pid
+            assert pid != pi.proc.pid and request["model"] == role_model("alfred")
             return "e2e-result-after-restart"
         latest = users[-1]
         if latest.startswith("e2e-cancel ") and messages[-1]["role"] != "tool":
@@ -981,7 +1137,7 @@ def recovery(binary, engine):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    scenarios = {"concurrent": concurrent, "hot-wait": hot_wait, "two-child-wait": two_child_wait, "branch": branch,
+    scenarios = {"roles": roles, "concurrent": concurrent, "hot-wait": hot_wait, "two-child-wait": two_child_wait, "branch": branch,
                  "result-frames": result_frames,
                  "cancel": cancel, "recovery": recovery}
     parser.add_argument("scenario", choices=["smoke", *scenarios, "all"])

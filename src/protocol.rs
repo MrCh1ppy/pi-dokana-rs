@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::{
@@ -80,75 +80,31 @@ pub(crate) async fn client(
                 Err("unauthorized".into())
             }
         } else {
-            let mut auth = json!({"role":role,"method":req.method});
+            // The connection role and credentials are separate from the requested task role.
+            let mut call = json!({"role":role,"method":req.method,"params":p});
             if let Some((id, generation)) = &identity {
-                auth["worker_id"] = json!(id);
-                auth["generation"] = json!(generation);
+                call["worker_id"] = json!(id);
+                call["generation"] = json!(generation);
             }
-            for key in ["task_id", "request_id", "event_id"] {
-                if let Some(v) = p.get(key) {
-                    auth[key] = v.clone();
-                }
-            }
-            let permitted = db
-                .call("authorize", auth)
+            let mut result = db
+                .call("authorized_call", call)
                 .await
-                .map(|v| v["valid"] == true)
-                .unwrap_or(false);
-            if !permitted {
-                Err("method not authorized for this connection role or generation".into())
-            } else {
+                .map_err(|e| e.to_string());
+            if let Ok(value) = &mut result {
                 match req.method.as_str() {
-                    "delegate" | "task_status" | "wait" | "cancel" | "ack" | "poll" | "settled" => {
-                        let method = req.method;
-                        let mut params = p;
-                        if method == "task_status"
-                            && role.as_deref() == Some("frontend")
-                            && !params["anchors"].is_array()
-                        {
-                            params["anchors"] = json!([]);
-                        }
-                        if matches!(
-                            method.as_str(),
-                            "delegate" | "wait" | "settled" | "task_status"
-                        ) {
-                            if let Some((id, generation)) = &identity {
-                                params["worker_id"] = json!(id);
-                                params["generation"] = json!(generation);
-                            } else if method == "settled" {
-                                return Err(anyhow!("worker identity required"));
-                            } else if method == "delegate" {
-                                if let Some(obj) = params.as_object_mut() {
-                                    obj.remove("worker_id");
-                                    obj.remove("generation");
-                                }
+                    "delegate" => {
+                        let created = value.as_object_mut().and_then(|obj| obj.remove("created"));
+                        if created == Some(Value::Bool(true)) {
+                            if let Some(task_id) = value["task_id"].as_str() {
+                                workers.spawn(task_id);
                             }
                         }
-                        let mut call = json!({"role":role,"method":method,"params":params});
-                        if let Some((id, generation)) = &identity {
-                            call["worker_id"] = json!(id);
-                            call["generation"] = json!(generation);
-                        }
-                        let result = db
-                            .call("authorized_call", call)
-                            .await
-                            .map_err(|e| e.to_string());
-                        if let Ok(value) = &result {
-                            match method.as_str() {
-                                "delegate" => {
-                                    if let Some(task_id) = value["task_id"].as_str() {
-                                        workers.spawn(task_id);
-                                    }
-                                }
-                                "settled" | "cancel" => workers.dispatch(value).await,
-                                _ => {}
-                            }
-                        }
-                        result
                     }
-                    _ => Err("unknown method".into()),
+                    "settled" | "cancel" => workers.dispatch(value).await,
+                    _ => {}
                 }
             }
+            result
         };
         let response = match result {
             Ok(v) => json!({"jsonrpc":"2.0","id":req.id,"result":v}),
