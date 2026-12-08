@@ -29,7 +29,7 @@ pub(crate) async fn client(
     let (r, mut w) = stream.into_split();
     let mut lines = BufReader::new(r).lines();
     let mut authorized = false;
-    let mut role: Option<String> = None;
+    let mut kind: Option<String> = None;
     let mut identity: Option<(String, i64)> = None;
     while let Some(line) = lines.next_line().await? {
         let req: Request = match serde_json::from_str(&line) {
@@ -38,8 +38,8 @@ pub(crate) async fn client(
         };
         let p = req.params;
         let result = if !authorized {
-            if req.method == "hello" && matches!(p["role"].as_str(), Some("frontend" | "worker")) {
-                let valid_worker = if p["role"] == "worker" {
+            if req.method == "hello" && matches!(p["kind"].as_str(), Some("frontend" | "worker")) {
+                let valid = if p["kind"] == "worker" {
                     let id = p["worker_id"].as_str().unwrap_or_default();
                     let generation = p["generation"].as_str().and_then(|v| v.parse::<i64>().ok());
                     let identity_valid = if let Some(generation) = generation {
@@ -60,10 +60,10 @@ pub(crate) async fn client(
                 } else {
                     p["token"] == token
                 };
-                if !valid_worker {
-                    Err("stale worker identity".into())
+                if !valid {
+                    Err("invalid connection credentials".into())
                 } else {
-                    if p["role"] == "worker" {
+                    if p["kind"] == "worker" {
                         identity = Some((
                             p["worker_id"].as_str().unwrap_or_default().to_owned(),
                             p["generation"]
@@ -72,7 +72,7 @@ pub(crate) async fn client(
                                 .unwrap_or_default(),
                         ));
                     }
-                    role = p["role"].as_str().map(str::to_owned);
+                    kind = p["kind"].as_str().map(str::to_owned);
                     authorized = true;
                     Ok(json!({"ok":true}))
                 }
@@ -80,8 +80,8 @@ pub(crate) async fn client(
                 Err("unauthorized".into())
             }
         } else {
-            // The connection role and credentials are separate from the requested task role.
-            let mut call = json!({"role":role,"method":req.method,"params":p});
+            // Credentials come from the authenticated connection, not the request.
+            let mut call = json!({"kind":kind,"method":req.method,"params":p});
             if let Some((id, generation)) = &identity {
                 call["worker_id"] = json!(id);
                 call["generation"] = json!(generation);

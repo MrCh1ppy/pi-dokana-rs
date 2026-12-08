@@ -1,6 +1,66 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, ensure, Result};
 use serde_json::{json, Value};
-use tokio::{io::AsyncWriteExt, process::ChildStdin};
+use std::path::Path;
+use tokio::{
+    io::{AsyncWriteExt, BufReader, Lines},
+    process::{ChildStdin, ChildStdout},
+};
+
+use crate::pi_messages::is_assistant_message;
+
+pub(crate) async fn worker_state(
+    input: &mut ChildStdin,
+    output: &mut Lines<BufReader<ChildStdout>>,
+) -> Result<Value> {
+    input
+        .write_all(b"{\"id\":\"dokana-startup\",\"type\":\"get_state\"}\n")
+        .await?;
+    while let Some(line) = output.next_line().await? {
+        let Ok(reply) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if reply["type"] == "response" && reply["id"] == "dokana-startup" {
+            ensure!(
+                reply["success"] == true,
+                "Pi rejected startup get_state: {}",
+                reply["error"]
+            );
+            return Ok(reply["data"].clone());
+        }
+    }
+    bail!("Pi exited before confirming startup configuration");
+}
+
+pub(crate) fn verify_startup(
+    state: &Value,
+    wanted_model: &str,
+    wanted_thinking: &str,
+    path: &Path,
+    expected_session_id: Option<&str>,
+) -> Result<()> {
+    let model = state["model"]["provider"]
+        .as_str()
+        .zip(state["model"]["id"].as_str())
+        .map(|(provider, id)| format!("{provider}/{id}"));
+    let thinking = state["thinkingLevel"].as_str();
+    ensure!(
+        model.as_deref() == Some(wanted_model) && thinking == Some(wanted_thinking),
+        "Pi selected model={} thinking={}; expected model={wanted_model} thinking={wanted_thinking}",
+        model.as_deref().unwrap_or("<missing>"),
+        thinking.unwrap_or("<missing>"),
+    );
+    ensure!(
+        state["sessionFile"].as_str().map(Path::new) == Some(path),
+        "Pi did not open the requested session path"
+    );
+    if let Some(id) = expected_session_id {
+        ensure!(
+            state["sessionId"].as_str() == Some(id),
+            "Pi did not restore the existing session"
+        );
+    }
+    Ok(())
+}
 
 #[derive(Default)]
 pub(crate) struct Messages {
@@ -52,7 +112,7 @@ impl Messages {
                     ));
                 }
             }
-            Some("message_end") if event["message"]["role"] == "assistant" => {
+            Some("message_end") if is_assistant_message(&event["message"]) => {
                 self.last_assistant = Some(event["message"].clone());
             }
             Some("agent_settled") => {
@@ -184,4 +244,26 @@ pub(crate) fn pi_result(
             "stderr":stderr,
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_silent_config_or_session_substitution() {
+        let path = Path::new("/example/history.jsonl");
+        let state = |id, thinking, session| {
+            json!({
+                "model":{"provider":"provider","id":id},"thinkingLevel":thinking,
+                "sessionFile":path,"sessionId":session,
+            })
+        };
+        let verify =
+            |state| verify_startup(&state, "provider/exact", "max", path, Some("previous"));
+        assert!(verify(state("exact", "max", "previous")).is_ok());
+        assert!(verify(state("exact", "high", "previous")).is_err());
+        assert!(verify(state("other", "max", "previous")).is_err());
+        assert!(verify(state("exact", "max", "new")).is_err());
+    }
 }

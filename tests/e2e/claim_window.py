@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Kill a real Dokana daemon after a worker wait event is claimed, before delivery."""
 
-import hashlib
 import ctypes
 import json
 import os
@@ -17,14 +16,6 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import run
-
-
-def scope(cwd, session):
-    digest = hashlib.sha256()
-    for part in (str(Path(cwd).resolve()).encode(), session.encode()):
-        digest.update(struct.pack(">Q", len(part)))
-        digest.update(part)
-    return digest.hexdigest()
 
 
 class ClaimWindowProxy:
@@ -174,7 +165,7 @@ def main():
                     cwd=pi.cwd, env=pi.env, text=True, timeout=10,
                 )
                 endpoint = json.loads(endpoint_text)
-                db_path = Path(pi.env["XDG_STATE_HOME"]) / "dokana" / scope(pi.cwd, pi.session_id) / "journal.sqlite"
+                db_path = run.journal_path(pi)
             proxy = ClaimWindowProxy(endpoint, db_path)
             try:
                 task = pi.submit(parent)
@@ -191,6 +182,7 @@ def main():
             assert proxy.captured.wait(2 * run.TIMEOUT), f"claim response window not reached; {proxy.failure}"
             assert proxy.failure is None, proxy.failure
             assert proxy.evidence and proxy.evidence["acked"] is False, proxy.evidence
+            assert proxy.evidence["status"] == "completed" and proxy.evidence["result"] == child.marker, proxy.evidence
             proxy_pid = proxy.pid
             proxy_evidence = proxy.evidence
             assert proxy_pid, "proxy did not identify daemon PID"
@@ -221,13 +213,17 @@ def main():
                 matches = [event for event in diagnostic.get("unacknowledged_events", [])
                            if event.get("event_id") == proxy_evidence["event_id"]]
                 assert matches, (proxy_evidence, diagnostic)
-                event = rpc("poll", anchor=0)["event"]
-                assert event["event_id"] == proxy_evidence["event_id"] and event["task_id"] == proxy_evidence["task_id"], event
-                assert event["status"] == "completed" and proxy_evidence["result"] in (event["result"], json.loads(json.dumps(event["result"]))), event
                 assert matches[0]["claimed_by"] == proxy_evidence["claimed_by"] and matches[0]["acked"] is False
-                with sqlite3.connect(db_path) as db:
-                    persisted = db.execute("SELECT acked,claimed_by FROM events WHERE id=?", (proxy_evidence["event_id"],)).fetchone()
-                assert persisted == (0, proxy_evidence["claimed_by"]), persisted
+                # Frontend poll is root-only; the child's claimed payload remains in the journal.
+                event = rpc("poll", anchor=0)
+                assert event == {"empty": True} or event["event"]["task_id"] == task, event
+                with run.journal(pi) as db:
+                    task_id, status, result, acked, owner = db.execute(
+                        "SELECT task_id,status,result,acked,claimed_by FROM events WHERE id=?", (proxy_evidence["event_id"],)
+                    ).fetchone()
+                assert (task_id, status, json.loads(result), acked, owner) == (
+                    proxy_evidence["task_id"], "completed", proxy_evidence["result"], 0, proxy_evidence["claimed_by"],
+                )
                 assert len(parent_pids) == 3, f"old parent was replayed: {parent_pids}"
     finally:
         if proxy:

@@ -35,7 +35,7 @@ function discover(ctx: ExtensionContext): Promise<Peer> {
     lines.once("line", (line) => {
       try {
         const address = object(JSON.parse(line));
-        resolve({ role: "frontend", socket: text(address?.socket, "socket"), token: text(address?.token, "token") });
+        resolve({ kind: "frontend", socket: text(address?.socket, "socket"), token: text(address?.token, "token") });
       } catch { reject(new Error("Dokana: invalid engine discovery line")); }
       finish();
     });
@@ -131,7 +131,7 @@ export default function (pi: ExtensionAPI) {
     close();
     try {
       // Load inside session_start so missing/broken model code cannot disable the extension itself.
-      const { applyJesterModel } = await import("./jester-model.ts");
+      const { applyJesterModel } = await import("./model-config.ts");
       await applyJesterModel(pi, ctx);
     } catch (error) {
       throw new Error(`Dokana: could not configure Jester model: ${String(error)}`, { cause: error });
@@ -160,11 +160,15 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.registerTool({ ...delegateTool(ALFRED_TARGET), executionMode: "sequential",
-    description: "Delegate authorized work on this branch to Alfred and return its task ID.",
+    description: "Queue new work or continue a completed task on this branch with Alfred and return the new task ID.",
     async execute(callId, input, signal, _update, ctx) {
-      const params = delegation(ALFRED_TARGET, input);
       const client = clientFor(ctx), manager = ctx.sessionManager, session = manager.getSessionId();
       const request_id = requestId(ctx, callId, "delegate");
+      const params = await delegation(ctx, ALFRED_TARGET, input);
+      signal?.throwIfAborted();
+      if (params.task_id !== undefined && !branchTasks(ctx).tasks.has(params.task_id)) {
+        throw new Error("Dokana: task is not on this branch");
+      }
       let anchor = manager.getBranch().find((entry) => marker(entry, session)?.request_id === request_id)?.id;
       if (!anchor) {
         pi.appendEntry(REQUEST, { session, request_id });
@@ -172,7 +176,8 @@ export default function (pi: ExtensionAPI) {
       }
       if (!anchor) throw new Error("Dokana: could not record branch anchor");
       syncHistory(ctx);
-      const reply = object(await client.call("delegate", { request_id, ...params, anchor }, signal));
+      const { anchors } = branchTasks(ctx);
+      const reply = object(await client.call("delegate", { request_id, ...params, anchor, anchors: [...anchors] }, signal));
       const task_id = text(reply?.task_id, "task_id");
       return { ...result({ task_id, request_id }), details: { task_id, request_id, session, anchor } };
     },

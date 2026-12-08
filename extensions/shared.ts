@@ -9,23 +9,31 @@ export const READ_ONLY_ROLES = ["explorer", "oracle"] as const;
 export const WRITE_ROLES = ["low-worker", "medium-worker", "deep-worker", "frontend-worker"] as const;
 export const SPECIALIST_ROLES = [...READ_ONLY_ROLES, ...WRITE_ROLES] as const;
 const WORKER_ROLES = [...ALFRED_TARGET, ...SPECIALIST_ROLES] as const;
-type Role = "jester" | typeof WORKER_ROLES[number];
+type WorkerRole = typeof WORKER_ROLES[number];
+export type Role = "jester" | WorkerRole;
 
 export function workerRole(value: unknown) {
   return WORKER_ROLES.find((role) => role === value);
 }
 
-export function delegateTool(roles: readonly string[]) {
+export function delegateTool(roles: readonly WorkerRole[]) {
   return {
     name: "delegate", label: "Delegate",
     parameters: Type.Object({ role: Type.Union(roles.map((role) => Type.Literal(role))),
-      prompt: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+      prompt: Type.String({ minLength: 1 }),
+      task_id: Type.Optional(Type.String({ minLength: 1, description: "Latest completed task to continue with the same role; omit for new work." })),
+    }, { additionalProperties: false }),
   };
 }
-export function delegation(roles: readonly string[], input: { role: unknown; prompt: unknown }) {
-  const role = text(input.role, "role");
-  if (!roles.includes(role)) throw new Error(`Dokana: delegate role must be one of ${roles.join(", ")}`);
-  return { role, prompt: text(input.prompt, "prompt").trim() };
+export async function delegation(ctx: ExtensionContext, roles: readonly WorkerRole[],
+  input: { role: unknown; prompt: unknown; task_id?: unknown }) {
+  const identity = roles.find((role) => role === input.role);
+  if (!identity) throw new Error(`Dokana: delegate role must be one of ${roles.join(", ")}`);
+  const prompt = text(input.prompt, "prompt").trim();
+  const task_id = input.task_id === undefined ? undefined : text(input.task_id, "task_id");
+  const { resolveModel } = await import("./model-config.ts");
+  const { spec } = await resolveModel(ctx, identity);
+  return { spec, prompt, ...(task_id === undefined ? {} : { task_id }) };
 }
 export const statusTool = {
   name: "task_status", label: "Task status",
@@ -86,7 +94,7 @@ export function lockRole(pi: ExtensionAPI, tools: string[], role: Role | undefin
     prompt = undefined;
     try {
       lock();
-      if (!role) throw new Error("Dokana: invalid or missing DOKANA_ROLE");
+      if (!role) throw new Error("Dokana: invalid or missing DOKANA_IDENTITY");
       const system = text(readFileSync(new URL(`../prompts/${role}.md`, import.meta.url), "utf8"), `${role} prompt`);
       await start?.(ctx);
       prompt = system;
@@ -126,7 +134,7 @@ export function lockRole(pi: ExtensionAPI, tools: string[], role: Role | undefin
 }
 
 export type Peer = { socket: string; token: string } & (
-  { role: "frontend" } | { role: "worker"; worker_id: string; generation: string }
+  { kind: "frontend" } | { kind: "worker"; worker_id: string; generation: string }
 );
 type Params = Record<string, unknown>;
 type Pending = { resolve(value: unknown): void; reject(reason: Error): void };

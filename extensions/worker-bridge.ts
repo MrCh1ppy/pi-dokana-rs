@@ -8,7 +8,7 @@ import { SPECIALIST_ROLES, WRITE_ROLES, delegateTool, delegation, engineClient, 
   lockRole, object, requestId, result, syncHistory, text, unpackEvent, workerRole, type EventId, type Peer } from "./shared.ts";
 
 export default function (pi: ExtensionAPI) {
-  const role = workerRole(process.env.DOKANA_ROLE);
+  const role = workerRole(process.env.DOKANA_IDENTITY);
   if (role !== "alfred") {
     const coding = role ? [createReadToolDefinition, createGrepToolDefinition, createFindToolDefinition,
       createLsToolDefinition].map((create) => create(process.cwd())) : [];
@@ -22,8 +22,8 @@ export default function (pi: ExtensionAPI) {
     return;
   }
 
-  const peer: Extract<Peer, { role: "worker" }> = {
-    role: "worker",
+  const peer: Extract<Peer, { kind: "worker" }> = {
+    kind: "worker",
     socket: text(process.env.DOKANA_SOCKET, "DOKANA_SOCKET"), token: text(process.env.DOKANA_TOKEN, "DOKANA_TOKEN"),
     worker_id: text(process.env.DOKANA_WORKER_ID, "DOKANA_WORKER_ID"),
     generation: text(process.env.DOKANA_GENERATION, "DOKANA_GENERATION"),
@@ -73,10 +73,10 @@ export default function (pi: ExtensionAPI) {
   lockRole(pi, ["delegate", "wait"], role);
 
   pi.registerTool({ ...delegateTool(SPECIALIST_ROLES),
-    description: "Queue a bounded assignment for a specialist. Use the returned request_id with wait to obtain the result.",
+    description: "Queue new work or continue a completed assignment with the same specialist. Use the returned request_id with wait.",
     async execute(callId, input, signal, _update, ctx) {
-      const params = delegation(SPECIALIST_ROLES, input);
       const request_id = requestId(ctx, callId, "delegate");
+      const params = await delegation(ctx, SPECIALIST_ROLES, input);
       const reply = object(await client.call("delegate", { request_id, ...params }, signal));
       return result({ task_id: text(reply?.task_id, "task_id"), request_id });
     },

@@ -1,11 +1,22 @@
-use anyhow::{anyhow, Result};
-use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
+use anyhow::{anyhow, ensure, Result};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
 pub(crate) fn db_call(db: &mut Connection, method: &str, p: &Value) -> Result<Value> {
+    db_call_with_session_check(db, method, p, &|_| Err(anyhow!("no managed session file")))
+}
+
+pub(crate) fn db_call_with_session_check(
+    db: &mut Connection,
+    method: &str,
+    p: &Value,
+    check_session: &dyn Fn(&str) -> Result<String>,
+) -> Result<Value> {
     match method {
-        "authorized_call" => authorized_call(db, p),
+        "authorized_call" => authorized_call(db, p, check_session),
         "start_task" => start_task(db, p),
         "validate_worker" => validate_worker(db, p),
         "task_runtime" => task_runtime(db, p),
@@ -21,36 +32,141 @@ pub(crate) fn db_call(db: &mut Connection, method: &str, p: &Value) -> Result<Va
     }
 }
 
-fn delegate(db: &Connection, p: &Value, role: &str) -> Result<Value> {
+#[derive(Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct TaskSpec {
+    identity: String,
+    model: String,
+    thinking: String,
+}
+
+fn delegate(
+    tx: &Transaction<'_>,
+    p: &Value,
+    check_session: &dyn Fn(&str) -> Result<String>,
+) -> Result<Value> {
     let req = p["request_id"]
         .as_str()
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("request_id required"))?;
     let prompt = p["prompt"]
         .as_str()
         .ok_or_else(|| anyhow!("prompt required"))?;
-    let owner = p["worker_id"].as_str();
-    let existing: Option<(String, Option<String>, Option<String>)> = db
-        .query_row(
-            "SELECT id,owner_worker_id,role FROM tasks WHERE request_id=?",
-            [req],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    let spec: TaskSpec = serde_json::from_value(p["spec"].clone())?;
+    ensure!(
+        [&spec.identity, &spec.model, &spec.thinking]
+            .into_iter()
+            .all(|s| !s.trim().is_empty()),
+        "spec requires nonempty identity, model and thinking"
+    );
+    let source = match &p["task_id"] {
+        Value::Null => None,
+        Value::String(id) if !id.is_empty() => Some(id.as_str()),
+        _ => return Err(anyhow!("task_id must be a nonempty string")),
+    };
+    let owner_worker = p["worker_id"].as_str();
+    // The database belongs to one daemon scope. A mapped task with NULL owner is a root.
+    let (owner_session, anchor, anchors) = if let Some(worker) = owner_worker {
+        let key: Option<String> =
+            tx.query_row("SELECT session_key FROM tasks WHERE id=?", [worker], |r| {
+                r.get(0)
+            })?;
+        (
+            Some(key.ok_or_else(|| anyhow!("worker has no session mapping"))?),
+            None,
+            None,
         )
+    } else {
+        let anchor = p["anchor"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("frontend delegate requires an anchor"))?;
+        let anchors = p["anchors"]
+            .as_array()
+            .filter(|a| a.iter().all(Value::is_string))
+            .ok_or_else(|| anyhow!("frontend delegate requires an array of anchors"))?;
+        (None, Some(anchor), Some(anchors))
+    };
+    let existing = tx.query_row(
+        "SELECT id,session_key,owner_session_key,spec,resumed_from,anchor FROM tasks WHERE request_id=?",
+        [req],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?)),
+    )
         .optional()?;
-    if let Some((id, existing_owner, existing_role)) = existing {
-        if existing_owner.as_deref() != owner {
-            return Err(anyhow!("request_id belongs to another worker"));
-        }
-        if existing_role.as_deref() != Some(role) {
-            return Err(anyhow!(
-                "request_id already bound to a different or unknown role"
-            ));
-        }
+    if let Some((id, key, owner, saved_spec, predecessor, saved_anchor)) = existing {
+        ensure!(key.is_some(), "request_id has no session mapping");
+        ensure!(
+            owner == owner_session,
+            "request_id belongs to another owner"
+        );
+        ensure!(
+            predecessor.as_deref() == source
+                && saved_anchor.as_deref() == anchor
+                && saved_spec
+                    .as_deref()
+                    .map(serde_json::from_str::<TaskSpec>)
+                    .transpose()?
+                    .as_ref()
+                    == Some(&spec),
+            "request_id is already bound to another delegation"
+        );
         return Ok(json!({"task_id":id,"created":false}));
     }
     let id = hex::encode(Sha256::digest(req.as_bytes()));
-    db.execute(
-        "INSERT INTO tasks(id,request_id,prompt,status,anchor,owner_worker_id,role) VALUES(?,?,?,'queued',?,?,?)",
-        params![id, req, prompt, p["anchor"].as_str(), owner, role],
+    let (key, fingerprint) = if let Some(source) = source {
+        let row = tx
+            .query_row(
+                "SELECT session_key,owner_session_key,spec,status,anchor FROM tasks WHERE id=?",
+                [source],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("source task not found"))?;
+        let (key, owner, saved_spec, status, old_anchor) = row;
+        let key = key.ok_or_else(|| anyhow!("source task has no session mapping"))?;
+        ensure!(
+            owner == owner_session,
+            "source task belongs to another owner"
+        );
+        ensure!(
+            status == "completed",
+            "source task is not completed: {status}"
+        );
+        let head: String = tx.query_row(
+            "SELECT id FROM tasks WHERE session_key=? ORDER BY rowid DESC LIMIT 1",
+            [&key],
+            |r| r.get(0),
+        )?;
+        ensure!(head == source, "source task is not the session head");
+        let saved: TaskSpec = serde_json::from_str(
+            &saved_spec.ok_or_else(|| anyhow!("source task has no recorded spec"))?,
+        )?;
+        ensure!(
+            saved.identity == spec.identity,
+            "source task has a different identity"
+        );
+        if let Some(anchors) = anchors {
+            ensure!(
+                old_anchor.is_some_and(|old| anchors.iter().any(|a| a.as_str() == Some(&old))),
+                "source task is not visible on this branch"
+            );
+        }
+        let fingerprint = check_session(&key)?;
+        (key, Some(fingerprint))
+    } else {
+        (id.clone(), None)
+    };
+    tx.execute(
+        "INSERT INTO tasks(id,request_id,prompt,status,anchor,owner_worker_id,session_key,owner_session_key,spec,resumed_from,session_file) VALUES(?,?,?,'queued',?,?,?,?,?,?,?)",
+        params![id, req, prompt, anchor, owner_worker, key, owner_session, serde_json::to_string(&spec)?, source, fingerprint],
     )?;
     Ok(json!({"task_id":id,"created":true}))
 }
@@ -58,8 +174,9 @@ fn delegate(db: &Connection, p: &Value, role: &str) -> Result<Value> {
 fn authorize(db: &Connection, peer: &str, method: &str, p: &Value) -> Result<bool> {
     if peer == "frontend" {
         return Ok(match method {
-            "delegate" => p["role"] == "alfred",
-            "task_status" | "cancel" | "poll" | "ack" => true,
+            "delegate" | "task_status" | "poll" => true,
+            "cancel" => return root_task(db, p["task_id"].as_str().unwrap_or_default()),
+            "ack" => return root_event(db, p["event_id"].as_i64().unwrap_or(-1)),
             _ => false,
         });
     }
@@ -76,24 +193,7 @@ fn authorize(db: &Connection, peer: &str, method: &str, p: &Value) -> Result<boo
         return Ok(false);
     }
     let valid = match method {
-        "delegate" => {
-            matches!(
-                p["role"].as_str(),
-                Some(
-                    "explorer"
-                        | "oracle"
-                        | "low-worker"
-                        | "medium-worker"
-                        | "deep-worker"
-                        | "frontend-worker"
-                )
-            ) && db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=? AND role='alfred')",
-                [id],
-                |r| r.get(0),
-            )?
-        }
-        "settled" => true,
+        "delegate" | "settled" => true,
         "wait" => {
             if let Some(req) = p["request_id"].as_str() {
                 db.query_row(
@@ -114,7 +214,7 @@ fn authorize(db: &Connection, peer: &str, method: &str, p: &Value) -> Result<boo
             .unwrap_or(true),
         "cancel" => owns_task(db, id, p["task_id"].as_str().unwrap_or_default())?,
         "ack" => db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE id=? AND claimed_by=?)",
+            "SELECT EXISTS(SELECT 1 FROM events e JOIN tasks t ON t.id=e.task_id WHERE e.id=?1 AND e.claimed_by=?2 AND t.owner_worker_id=?2)",
             params![p["event_id"].as_i64().unwrap_or(-1), id],
             |r| r.get(0),
         )?,
@@ -123,13 +223,17 @@ fn authorize(db: &Connection, peer: &str, method: &str, p: &Value) -> Result<boo
     Ok(valid)
 }
 
-fn authorized_call(db: &mut Connection, p: &Value) -> Result<Value> {
+fn authorized_call(
+    db: &mut Connection,
+    p: &Value,
+    check_session: &dyn Fn(&str) -> Result<String>,
+) -> Result<Value> {
     let method = p["method"]
         .as_str()
         .ok_or_else(|| anyhow!("method required"))?;
-    let peer = p["role"]
+    let peer = p["kind"]
         .as_str()
-        .ok_or_else(|| anyhow!("connection role required"))?;
+        .ok_or_else(|| anyhow!("connection kind required"))?;
     let mut params = match &p["params"] {
         Value::Null => json!({}),
         params if params.is_object() => params.clone(),
@@ -143,28 +247,30 @@ fn authorized_call(db: &mut Connection, p: &Value) -> Result<Value> {
             Value::Null
         };
     }
+    // Only the in-process supervisor can signal either phase of process exit.
+    params.as_object_mut().unwrap().remove("exited");
     if peer == "frontend" && method == "task_status" && !params["anchors"].is_array() {
         params["anchors"] = json!([]);
     }
-    let target_role = if method == "delegate" {
-        Some(
-            params["role"]
-                .as_str()
-                .ok_or_else(|| anyhow!("delegate requires a string role"))?,
-        )
-    } else {
-        None
-    };
+    if method == "delegate" {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(
+            authorize(&tx, peer, method, &params)?,
+            "delegate not authorized for this connection or generation"
+        );
+        let result = delegate(&tx, &params, check_session)?;
+        tx.commit()?;
+        return Ok(result);
+    }
     if !authorize(db, peer, method, &params)? {
         return Err(anyhow!(
-            "method not authorized for this connection role or generation"
+            "method not authorized for this connection or generation"
         ));
     }
-    if let Some(role) = target_role {
-        delegate(db, &params, role)
-    } else {
-        db_call(db, method, &params)
+    if method == "poll" {
+        params["roots_only"] = json!(true);
     }
+    db_call_with_session_check(db, method, &params, check_session)
 }
 
 fn start_task(db: &mut Connection, p: &Value) -> Result<Value> {
@@ -172,20 +278,36 @@ fn start_task(db: &mut Connection, p: &Value) -> Result<Value> {
         .as_str()
         .ok_or_else(|| anyhow!("task_id required"))?;
     let tx = db.transaction()?;
-    let row: Option<(String, String, Option<String>)> = tx
+    let row = tx
         .query_row(
-            "SELECT prompt,status,role FROM tasks WHERE id=?",
+            "SELECT prompt,status,session_key,spec,resumed_from,session_file FROM tasks WHERE id=?",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((prompt, status, role)) = row else {
+    let Some((prompt, status, key, spec, predecessor, session_file)) = row else {
         return Err(anyhow!("task not found"));
     };
     if status != "queued" {
         return Ok(json!({"started":false}));
     }
-    let role = role.ok_or_else(|| anyhow!("task has no recorded role"))?;
+    let key = key.ok_or_else(|| anyhow!("task has no session mapping"))?;
+    let spec: TaskSpec =
+        serde_json::from_str(&spec.ok_or_else(|| anyhow!("task has no recorded spec"))?)?;
+    let resume = predecessor.is_some();
+    ensure!(
+        !resume || session_file.is_some(),
+        "continuation has no verified session file"
+    );
     tx.execute(
         "UPDATE tasks SET status='running',generation=generation+1 WHERE id=? AND status='queued'",
         [id],
@@ -194,7 +316,9 @@ fn start_task(db: &mut Connection, p: &Value) -> Result<Value> {
         r.get(0)
     })?;
     tx.commit()?;
-    Ok(json!({"started":true,"task_id":id,"prompt":prompt,"generation":generation,"role":role}))
+    Ok(
+        json!({"started":true,"task_id":id,"prompt":prompt,"generation":generation,"session_key":key,"resume":resume,"spec":spec,"session_file":session_file}),
+    )
 }
 
 fn validate_worker(db: &Connection, p: &Value) -> Result<Value> {
@@ -211,19 +335,17 @@ fn task_runtime(db: &Connection, p: &Value) -> Result<Value> {
     let id = p["task_id"]
         .as_str()
         .ok_or_else(|| anyhow!("task_id required"))?;
-    let row: Option<(String, Option<String>, i64, Option<String>)> = db
+    let row: Option<(String, Option<String>, i64)> = db
         .query_row(
-            "SELECT status,wait_request_id,generation,role FROM tasks WHERE id=?",
+            "SELECT status,wait_request_id,generation FROM tasks WHERE id=?",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((status, wait_request_id, generation, role)) = row else {
+    let Some((status, wait_request_id, generation)) = row else {
         return Err(anyhow!("task not found"));
     };
-    Ok(
-        json!({"status":status,"wait_request_id":wait_request_id,"generation":generation,"role":role}),
-    )
+    Ok(json!({"status":status,"wait_request_id":wait_request_id,"generation":generation}))
 }
 
 fn task_status(db: &Connection, p: &Value) -> Result<Value> {
@@ -237,7 +359,7 @@ fn task_status(db: &Connection, p: &Value) -> Result<Value> {
     } else if !p.get("anchors").is_some() && p["task_id"].is_string() {
         tx.prepare("SELECT id,status FROM tasks WHERE id=? ORDER BY rowid")?
     } else {
-        tx.prepare("SELECT id,status FROM tasks WHERE anchor IN (SELECT value FROM json_each(?)) ORDER BY rowid")?
+        tx.prepare("SELECT id,status FROM tasks WHERE owner_worker_id IS NULL AND anchor IN (SELECT value FROM json_each(?)) ORDER BY rowid")?
     };
     let anchors_value = p
         .get("anchors")
@@ -321,7 +443,7 @@ fn task_status(db: &Connection, p: &Value) -> Result<Value> {
         let pending_events: i64 = if let Some(worker) = worker {
             tx.query_row("SELECT count(*) FROM events e JOIN tasks t ON t.id=e.task_id WHERE t.owner_worker_id=? AND e.acked=0", [worker], |r| r.get(0))?
         } else {
-            tx.query_row("SELECT count(*) FROM events e WHERE e.acked=0 AND e.anchor IN (SELECT value FROM json_each(?))", [anchors], |r| r.get(0))?
+            tx.query_row("SELECT count(*) FROM events e JOIN tasks t ON t.id=e.task_id WHERE t.owner_worker_id IS NULL AND e.acked=0 AND e.anchor IN (SELECT value FROM json_each(?))", [anchors], |r| r.get(0))?
         };
         json!({"running_count":running_count,"pending_events":pending_events,"tasks":tasks})
     };
@@ -334,6 +456,11 @@ fn finish(db: &mut Connection, p: &Value) -> Result<Value> {
         .as_str()
         .ok_or_else(|| anyhow!("task_id required"))?;
     let status = p["status"].as_str().unwrap_or("needs_review");
+    ensure!(
+        matches!(status, "completed" | "needs_review"),
+        "invalid terminal status"
+    );
+    require_exit(status, p)?;
     let result = p.get("result").cloned().unwrap_or(Value::Null);
     let text = serde_json::to_string(&result)?;
     let tx = db.transaction()?;
@@ -356,11 +483,12 @@ fn finish(db: &mut Connection, p: &Value) -> Result<Value> {
 
 fn poll(db: &Connection, p: &Value) -> Result<Value> {
     let anchor = p["anchor"].as_i64().unwrap_or(0);
-    let mut stmt = db.prepare("SELECT id,task_id,status,result,anchor FROM events WHERE id>? AND acked=0 ORDER BY id LIMIT 1")?;
-    let row = stmt.query_row([anchor], EventRow::read);
-    Ok(row
-        .map(EventRow::into_response)
-        .unwrap_or_else(|_| json!({"empty":true})))
+    let row = db.query_row(
+        "SELECT e.id,e.task_id,e.status,e.result,e.anchor FROM events e WHERE e.id>?1 AND e.acked=0 AND
+         (NOT ?2 OR EXISTS(SELECT 1 FROM tasks t WHERE t.id=e.task_id AND t.owner_worker_id IS NULL)) ORDER BY e.id LIMIT 1",
+        params![anchor, p["roots_only"] == true], EventRow::read,
+    ).optional()?;
+    Ok(row.map_or_else(|| json!({"empty":true}), EventRow::into_response))
 }
 
 fn ack(db: &Connection, p: &Value) -> Result<Value> {
@@ -468,6 +596,11 @@ fn settled(db: &mut Connection, p: &Value) -> Result<Value> {
         tx.commit()?;
         return Ok(json!({"action":"wait","worker_id":id,"resume":[]}));
     }
+    if p["exited"] == false {
+        // The child may have cleared the wait since the supervisor read task_runtime.
+        return Ok(json!({"action":"exit","worker_id":id,"resume":[]}));
+    }
+    ensure!(p["exited"] == true, "completion requires worker exit");
     let unawaited = unawaited_children(&tx, id)?;
     let final_status = if outcome_status == "needs_review" {
         "needs_review"
@@ -520,15 +653,7 @@ fn cancel(db: &mut Connection, p: &Value) -> Result<Value> {
     tx.execute("UPDATE tasks SET status='needs_review',result=?,generation=generation+1,wait_request_id=NULL WHERE id=?",params![serde_json::to_string(&result)?,id])?;
     append_terminal_event(&tx, id)?;
     let request_id = request_id_for_task(&tx, id)?;
-    let parent = claim_event_for_waiting_parent(&tx, id, &request_id)?;
-    // Cancel keeps its id-only UPDATE; finish/settled recheck waiting and settled.
-    if let Some(parent) = &parent {
-        tx.execute(
-            "UPDATE tasks SET status='running',wait_request_id=NULL,settled=0 WHERE id=?",
-            [parent],
-        )?;
-    }
-    let resume: Vec<_> = parent.into_iter().collect();
+    let resume = resume_settled_parent(&tx, id, &request_id)?;
     tx.commit()?;
     Ok(
         json!({"action":"cancel","cancelled":true,"worker_id":id,"generation":generation,"resume":resume}),
@@ -563,6 +688,30 @@ fn is_worker_active(db: &Connection, id: &str, generation: i64) -> rusqlite::Res
         params![id, generation],
         |r| r.get(0),
     )
+}
+
+fn require_exit(status: &str, p: &Value) -> Result<()> {
+    // `exited` is supplied only by the supervisor after reaping the successful child.
+    ensure!(
+        status != "completed" || p["exited"] == true,
+        "completion requires worker exit"
+    );
+    Ok(())
+}
+
+fn root_task(db: &Connection, task: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=? AND owner_worker_id IS NULL)",
+        [task],
+        |r| r.get(0),
+    )?)
+}
+
+fn root_event(db: &Connection, event: i64) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events e JOIN tasks t ON t.id=e.task_id WHERE e.id=? AND t.owner_worker_id IS NULL)",
+        [event], |r| r.get(0),
+    )?)
 }
 
 fn owns_task(db: &Connection, owner: &str, task: &str) -> rusqlite::Result<bool> {
@@ -601,8 +750,8 @@ fn claim_event_for_waiting_parent(
     request_id: &str,
 ) -> rusqlite::Result<Option<String>> {
     let candidate: Option<String> = tx.query_row(
-        "SELECT id FROM tasks WHERE status='waiting' AND settled=1 AND wait_request_id=? ORDER BY rowid LIMIT 1",
-        [request_id],
+        "SELECT id FROM tasks WHERE id=(SELECT owner_worker_id FROM tasks WHERE id=?1) AND status='waiting' AND settled=1 AND wait_request_id=?2",
+        params![id, request_id],
         |r| r.get(0),
     ).ok();
     let Some(parent) = candidate else {

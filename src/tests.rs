@@ -2,9 +2,9 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
 use crate::{
-    db_actor::init_schema,
+    db_actor::{init_schema, Db},
     pi::{pi_result, safe_error},
-    store::db_call,
+    store::{db_call, db_call_with_session_check},
     worker::worker_token,
 };
 
@@ -21,15 +21,19 @@ fn add_task(
     generation: i64,
     owner: Option<&str>,
 ) {
-    let role = if owner.is_some() {
-        "explorer"
-    } else {
-        "alfred"
-    };
-    db.execute("INSERT INTO tasks(id,request_id,prompt,status,generation,owner_worker_id,role) VALUES(?,?,?,?,?,?,?)",params![id,request,"work",status,generation,owner,role]).unwrap();
+    db.execute("INSERT INTO tasks(id,request_id,prompt,status,generation,owner_worker_id,session_key,owner_session_key,spec) VALUES(?,?,?,?,?,?,?,?,?)",params![id,request,"work",status,generation,owner,id,owner,spec("sample").to_string()]).unwrap();
 }
 fn call(db: &mut Connection, method: &str, p: Value) -> Value {
     db_call(db, method, &p).unwrap()
+}
+fn envelope(worker: Option<(&str, i64)>, method: &str, params: Value) -> Value {
+    let mut envelope = json!({"kind":"frontend","method":method,"params":params});
+    if let Some((id, generation)) = worker {
+        envelope["kind"] = json!("worker");
+        envelope["worker_id"] = json!(id);
+        envelope["generation"] = json!(generation);
+    }
+    envelope
 }
 fn rpc(
     db: &mut Connection,
@@ -37,13 +41,52 @@ fn rpc(
     method: &str,
     params: Value,
 ) -> anyhow::Result<Value> {
-    let mut envelope = json!({"role":"frontend","method":method,"params":params});
-    if let Some((id, generation)) = worker {
-        envelope["role"] = json!("worker");
-        envelope["worker_id"] = json!(id);
-        envelope["generation"] = json!(generation);
-    }
-    db_call(db, "authorized_call", &envelope)
+    db_call(db, "authorized_call", &envelope(worker, method, params))
+}
+fn spec(identity: &str) -> Value {
+    json!({"identity":identity,"model":"provider/model","thinking":"high"})
+}
+fn delegation(request: &str, identity: &str) -> Value {
+    json!({"request_id":request,"prompt":"work","spec":spec(identity)})
+}
+fn frontend(request: &str, identity: &str, ancestors: &[&str]) -> Value {
+    let mut p = delegation(request, identity);
+    p["anchor"] = json!(request);
+    p["anchors"] = json!(ancestors);
+    p
+}
+fn continuation(mut p: Value, source: &str) -> Value {
+    p["task_id"] = json!(source);
+    p
+}
+
+fn delegate_checked(
+    db: &mut Connection,
+    peer: Option<(&str, i64)>,
+    p: Value,
+) -> anyhow::Result<Value> {
+    db_call_with_session_check(
+        db,
+        "authorized_call",
+        &envelope(peer, "delegate", p),
+        &|_| Ok("verified-file".into()),
+    )
+}
+
+fn task_id(reply: &Value) -> &str {
+    reply["task_id"].as_str().unwrap()
+}
+
+fn start(db: &mut Connection, id: &str) -> Value {
+    call(db, "start_task", json!({"task_id":id}))
+}
+
+fn settle_after_exit(db: &mut Connection, id: &str, generation: i64) -> Value {
+    call(
+        db,
+        "settled",
+        json!({"worker_id":id,"generation":generation,"result":"done","exited":true}),
+    )
 }
 fn started(db: &mut Connection, id: &str, request: &str, owner: Option<&str>) -> i64 {
     add_task(db, id, request, "queued", 0, owner);
@@ -56,30 +99,25 @@ fn delegate_is_idempotent_and_rejects_cross_worker_request_replay() {
     let mut db = db();
     let parent = started(&mut db, "parent", "p", None);
     let other = started(&mut db, "other", "o", None);
-    let params = json!({"request_id":"stable","prompt":"one","role":"explorer"});
+    let params = delegation("stable", "opaque/v1");
     let peer = Some(("parent", parent));
     let first = rpc(&mut db, peer, "delegate", params.clone()).unwrap();
-    let again = rpc(
-        &mut db,
-        peer,
-        "delegate",
-        json!({"request_id":"stable","prompt":"different","role":"explorer"}),
-    )
-    .unwrap();
+    let mut replay = params.clone();
+    replay["prompt"] = json!("different");
+    let again = rpc(&mut db, peer, "delegate", replay).unwrap();
     assert_eq!(first["task_id"], again["task_id"]);
     assert_eq!(first["created"], true);
     assert_eq!(again["created"], false);
     assert!(rpc(&mut db, Some(("other", other)), "delegate", params).is_err());
-    assert!(rpc(
-        &mut db,
-        peer,
-        "delegate",
-        json!({"request_id":"stable","prompt":"x","role":"oracle"}),
-    )
-    .is_err());
+    assert!(rpc(&mut db, peer, "delegate", delegation("stable", "opaque/v2"),).is_err());
     let started = call(&mut db, "start_task", json!({"task_id":first["task_id"]}));
-    assert_eq!(started["prompt"], "one");
-    assert_eq!(started["role"], "explorer");
+    assert_eq!(started["prompt"], "work");
+    assert_eq!(started["spec"], spec("opaque/v1"));
+    assert_eq!(started["session_key"], first["task_id"]);
+    assert_eq!(started["resume"], false);
+    let key = started["session_key"].as_str().unwrap();
+    assert_eq!(key.len(), 64);
+    assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
     assert_eq!(
         db.query_row(
             "SELECT count(*) FROM tasks WHERE owner_worker_id IS NOT NULL",
@@ -92,67 +130,338 @@ fn delegate_is_idempotent_and_rejects_cross_worker_request_replay() {
 }
 
 #[test]
-fn delegation_uses_authenticated_peer_and_persisted_worker_role() {
+fn delegation_uses_authenticated_peer_at_arbitrary_depth() {
     let mut db = db();
-    let target = |request, role: &str| json!({"request_id":request,"prompt":"work","role":role});
-    let root_params = json!({
-        "request_id":"root","prompt":"work","anchor":"a","role":"alfred",
-        "worker_id":"fake","generation":123,
-    });
-    let frontend = rpc(&mut db, None, "delegate", root_params).unwrap();
-    let parent = frontend["task_id"].as_str().unwrap();
+    let mut root_params = frontend("root", "root-identity", &[]);
+    root_params["worker_id"] = json!("fake");
+    root_params["generation"] = json!(123);
+    let root = rpc(&mut db, None, "delegate", root_params).unwrap();
+    let parent = task_id(&root);
     let started = call(&mut db, "start_task", json!({"task_id":parent}));
-    assert_eq!(started["role"], "alfred");
+    assert_eq!(started["spec"], spec("root-identity"));
     let pg = started["generation"].as_i64().unwrap();
-    let alfred = Some((parent, pg));
-    let missing = json!({"request_id":"missing","prompt":"work"});
+    let mut missing = frontend("missing", "opaque", &[]);
+    missing.as_object_mut().unwrap().remove("spec");
     assert!(rpc(&mut db, None, "delegate", missing).is_err());
-    assert!(rpc(&mut db, None, "delegate", target("unknown", "other")).is_err());
-    for role in ["jester", "alfred", "frontend", "worker"] {
-        assert!(rpc(&mut db, alfred, "delegate", target("bad", role)).is_err());
-    }
-    assert!(rpc(&mut db, None, "delegate", target("bad", "jester")).is_err());
-    let stale = json!({
-        "request_id":"stale","prompt":"work","role":"oracle","generation":pg
-    });
+    assert!(rpc(&mut db, None, "delegate", delegation("no-anchor", "opaque")).is_err());
+    let mut stale = delegation("stale", "opaque");
+    stale["generation"] = json!(pg);
     assert!(rpc(&mut db, Some((parent, pg + 1)), "delegate", stale).is_err());
     let unbound = json!({
-        "role":"worker","method":"delegate","params":{
-            "request_id":"missing-identity","prompt":"work","role":"oracle",
-            "worker_id":parent,"generation":pg,
-        },
+        "kind":"worker","method":"delegate","params":{"worker_id":parent,"generation":pg},
     });
     assert!(db_call(&mut db, "authorized_call", &unbound).is_err());
 
-    for expert in [
-        "explorer",
-        "oracle",
-        "low-worker",
-        "medium-worker",
-        "deep-worker",
-        "frontend-worker",
-    ] {
-        assert!(rpc(&mut db, None, "delegate", target(expert, expert)).is_err());
-        let mut params = target(expert, expert);
+    let mut current = (parent.to_string(), pg);
+    for depth in 1..=6 {
+        let identity = format!("node::{depth}");
+        let mut params = delegation(&format!("request-{depth}"), &identity);
         params["worker_id"] = json!("fake");
-        let child = rpc(&mut db, alfred, "delegate", params).unwrap();
+        params["anchor"] = json!("root");
+        let owner = Some((current.0.as_str(), current.1));
+        let child = rpc(&mut db, owner, "delegate", params).unwrap();
         let child_id = child["task_id"].as_str().unwrap();
         let started = call(&mut db, "start_task", json!({"task_id":child_id}));
-        assert_eq!(started["role"], expert);
-        let child_peer = Some((child_id, started["generation"].as_i64().unwrap()));
-        let forged = json!({
-            "request_id":"forged","prompt":"work","role":"oracle",
-            "worker_id":parent,"generation":pg,"caller_role":"alfred",
-        });
-        assert!(rpc(&mut db, child_peer, "delegate", forged).is_err());
-        let owned = rpc(&mut db, alfred, "task_status", json!({"task_id":child_id})).unwrap();
-        assert_eq!(owned["task_id"], child_id);
+        assert_eq!(started["spec"], spec(&identity));
+        let selector = json!({"task_id":child_id});
+        assert_eq!(
+            rpc(&mut db, owner, "task_status", selector.clone()).unwrap()["task_id"],
+            child_id
+        );
+        assert!(rpc(&mut db, None, "cancel", selector.clone()).is_err());
+        if depth > 1 {
+            assert!(rpc(&mut db, Some((parent, pg)), "task_status", selector).is_err());
+        }
+        current = (
+            child_id.to_string(),
+            started["generation"].as_i64().unwrap(),
+        );
     }
-    let branch = json!({"anchors":["a"],"worker_id":parent,"generation":pg});
+    let branch = json!({"anchors":["root"],"worker_id":parent,"generation":pg});
     let view = rpc(&mut db, None, "task_status", branch).unwrap();
     assert_eq!(view["tasks"].as_array().unwrap().len(), 1);
     assert_eq!(view["tasks"][0]["task_id"], parent);
     assert!(rpc(&mut db, None, "task_status", json!({"task_id":parent})).is_err());
+}
+
+#[test]
+fn frontend_continuation_is_head_and_branch_bound_and_replays_after_head_moves() {
+    let mut db = db();
+    let first = delegate_checked(&mut db, None, frontend("first", "opaque/v1", &[])).unwrap();
+    let id = task_id(&first);
+    let next = continuation(frontend("next", "opaque/v1", &["first"]), id);
+    for phase in ["queued", "running"] {
+        let error = delegate_checked(&mut db, None, next.clone()).unwrap_err();
+        assert!(error.to_string().contains(phase));
+        if phase == "queued" {
+            start(&mut db, id);
+        }
+    }
+    assert!(
+        rpc(&mut db, Some((id, 1)), "settled", json!({"exited":true}))
+            .unwrap_err()
+            .to_string()
+            .contains("requires worker exit")
+    );
+    assert!(db_call(
+        &mut db,
+        "finish",
+        &json!({"task_id":id,"generation":1,"status":"completed"})
+    )
+    .is_err());
+    assert!(delegate_checked(&mut db, None, next.clone()).is_err());
+    settle_after_exit(&mut db, id, 1);
+
+    let sibling = continuation(frontend("next", "opaque/v1", &["next", "other-branch"]), id);
+    assert!(delegate_checked(&mut db, None, sibling)
+        .unwrap_err()
+        .to_string()
+        .contains("not visible"));
+    let mismatch = continuation(frontend("next", "opaque/v2", &["first"]), id);
+    assert!(delegate_checked(&mut db, None, mismatch)
+        .unwrap_err()
+        .to_string()
+        .contains("different identity"));
+
+    let mut next = next;
+    next["spec"]["model"] = json!("provider/changed");
+    next["spec"]["thinking"] = json!("low");
+    let second = delegate_checked(&mut db, None, next.clone()).unwrap();
+    let second_id = task_id(&second);
+    assert_ne!(second_id, id);
+    let new_branch = continuation(frontend("competing", "opaque/v1", &["first"]), id);
+    assert!(delegate_checked(&mut db, None, new_branch)
+        .unwrap_err()
+        .to_string()
+        .contains("not the session head"));
+    let second_started = start(&mut db, second_id);
+    assert_eq!(second_started["session_key"], id);
+    assert_eq!(second_started["resume"], true);
+    assert_eq!(second_started["spec"], next["spec"]);
+    assert_eq!(second_started["session_file"], "verified-file");
+    settle_after_exit(&mut db, second_id, 1);
+    let hidden = continuation(frontend("third", "opaque/v1", &["first"]), second_id);
+    assert!(delegate_checked(&mut db, None, hidden).is_err());
+    let third = delegate_checked(
+        &mut db,
+        None,
+        continuation(
+            frontend("third", "opaque/v1", &["first", "next"]),
+            second_id,
+        ),
+    )
+    .unwrap();
+    assert_eq!(start(&mut db, task_id(&third))["session_key"], id);
+
+    // Replay only returns the already allocated turn, even if the current head or file changed.
+    assert_eq!(
+        rpc(&mut db, None, "delegate", next.clone()).unwrap(),
+        json!({"task_id":second_id,"created":false})
+    );
+    next["task_id"] = json!(task_id(&third));
+    assert!(delegate_checked(&mut db, None, next).is_err());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM tasks", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+}
+
+#[test]
+fn two_level_continuations_follow_parent_sessions_but_operations_use_the_current_turn() {
+    let mut db = db();
+    let root = delegate_checked(&mut db, None, frontend("a1", "a", &[])).unwrap();
+    let a1 = task_id(&root);
+    start(&mut db, a1);
+    let a1_peer = Some((a1, 1));
+    let child = delegate_checked(&mut db, a1_peer, delegation("b1", "b")).unwrap();
+    let b1 = task_id(&child);
+    start(&mut db, b1);
+    let grandchild = delegate_checked(&mut db, Some((b1, 1)), delegation("c1", "c")).unwrap();
+    let c1 = task_id(&grandchild);
+    start(&mut db, c1);
+    settle_after_exit(&mut db, c1, 1);
+    let c1_event = rpc(&mut db, Some((b1, 1)), "wait", json!({"task_id":c1})).unwrap()["event"]
+        ["event_id"]
+        .clone();
+    settle_after_exit(&mut db, b1, 1);
+    let b1_event = rpc(&mut db, a1_peer, "wait", json!({"request_id":"b1"})).unwrap()["event"]
+        ["event_id"]
+        .clone();
+    assert_eq!(
+        rpc(&mut db, None, "poll", json!({})).unwrap(),
+        json!({"empty":true})
+    );
+    assert!(rpc(&mut db, None, "ack", json!({"event_id":b1_event})).is_err());
+    settle_after_exit(&mut db, a1, 1);
+
+    let root = delegate_checked(
+        &mut db,
+        None,
+        continuation(frontend("a2", "a", &["a1"]), a1),
+    )
+    .unwrap();
+    let a2 = task_id(&root);
+    assert_eq!(start(&mut db, a2)["session_key"], a1);
+    let a2_peer = Some((a2, 1));
+    let b2_request = continuation(delegation("b2", "b"), b1);
+    let other = delegate_checked(&mut db, None, frontend("other", "a", &[])).unwrap();
+    let other_id = task_id(&other);
+    start(&mut db, other_id);
+    assert!(
+        delegate_checked(&mut db, Some((other_id, 1)), b2_request.clone())
+            .unwrap_err()
+            .to_string()
+            .contains("another owner")
+    );
+    assert!(delegate_checked(
+        &mut db,
+        None,
+        continuation(frontend("front-cannot", "b", &["a1"]), b1)
+    )
+    .is_err());
+    assert!(delegate_checked(&mut db, a1_peer, b2_request.clone()).is_err());
+    let child = delegate_checked(&mut db, a2_peer, b2_request).unwrap();
+    let b2 = task_id(&child);
+    assert_eq!(start(&mut db, b2)["session_key"], b1);
+    assert!(rpc(&mut db, a2_peer, "wait", json!({"task_id":b1})).is_err());
+    assert!(rpc(&mut db, a2_peer, "wait", json!({"request_id":"b1"})).is_err());
+    assert!(rpc(&mut db, a2_peer, "cancel", json!({"task_id":b1})).is_err());
+    assert!(rpc(&mut db, a2_peer, "ack", json!({"event_id":b1_event})).is_err());
+
+    let b2_peer = Some((b2, 1));
+    assert!(rpc(&mut db, b2_peer, "ack", json!({"event_id":c1_event})).is_err());
+    let grandchild =
+        delegate_checked(&mut db, b2_peer, continuation(delegation("c2", "c"), c1)).unwrap();
+    let c2 = task_id(&grandchild);
+    assert_eq!(start(&mut db, c2)["session_key"], c1);
+    assert_eq!(
+        rpc(&mut db, b2_peer, "wait", json!({"task_id":c2})).unwrap()["waiting"],
+        true
+    );
+    assert_eq!(
+        rpc(&mut db, b2_peer, "settled", json!({})).unwrap()["action"],
+        "wait"
+    );
+    assert_eq!(settle_after_exit(&mut db, c2, 1)["resume"], json!([b2]));
+    let receipt = rpc(&mut db, b2_peer, "wait", json!({"request_id":"c2"})).unwrap();
+    assert_eq!(receipt["event"]["task_id"], c2);
+    assert_eq!(
+        rpc(
+            &mut db,
+            b2_peer,
+            "ack",
+            json!({"event_id":receipt["event"]["event_id"]})
+        )
+        .unwrap()["ok"],
+        true
+    );
+    assert_eq!(
+        rpc(&mut db, a2_peer, "cancel", json!({"task_id":b2})).unwrap()["cancelled"],
+        true
+    );
+}
+
+#[test]
+fn waiting_and_unsuccessful_heads_cannot_be_continued() {
+    let mut db = db();
+    for (request, status) in [
+        ("waiting", "waiting"),
+        ("cancelled", "needs_review"),
+        ("failed", "needs_review"),
+        ("unawaited", "completed_with_unawaited"),
+    ] {
+        let root = delegate_checked(&mut db, None, frontend(request, "a", &[])).unwrap();
+        let id = task_id(&root);
+        start(&mut db, id);
+        let peer = Some((id, 1));
+        match request {
+            "cancelled" => {
+                rpc(&mut db, None, "cancel", json!({"task_id":id})).unwrap();
+            }
+            "failed" => {
+                call(
+                    &mut db,
+                    "finish",
+                    json!({"task_id":id,"generation":1,"status":"needs_review"}),
+                );
+            }
+            _ => {
+                let child =
+                    delegate_checked(&mut db, peer, delegation(&format!("{request}-child"), "b"))
+                        .unwrap();
+                if request == "waiting" {
+                    rpc(&mut db, peer, "wait", json!({"task_id":task_id(&child)})).unwrap();
+                    rpc(&mut db, peer, "settled", json!({})).unwrap();
+                } else {
+                    settle_after_exit(&mut db, id, 1);
+                }
+            }
+        }
+        let next = continuation(frontend("next", "a", &[request]), id);
+        assert!(delegate_checked(&mut db, None, next)
+            .unwrap_err()
+            .to_string()
+            .ends_with(status));
+    }
+}
+
+#[tokio::test]
+async fn managed_file_validation_does_not_reserve_missing_or_invalid_history() {
+    use crate::history::{create_private_dir, prepare_history};
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let scope = cwd.join("scope");
+    create_private_dir(&scope).unwrap();
+    let journal = scope.join("journal.sqlite");
+    let database = Db::start(journal.clone(), cwd.clone());
+    let root = database
+        .call(
+            "authorized_call",
+            envelope(None, "delegate", frontend("first", "a", &[])),
+        )
+        .await
+        .unwrap();
+    let id = task_id(&root);
+    database
+        .call("start_task", json!({"task_id":id}))
+        .await
+        .unwrap();
+    database
+        .call(
+            "settled",
+            json!({"worker_id":id,"generation":1,"exited":true}),
+        )
+        .await
+        .unwrap();
+    let next = envelope(
+        None,
+        "delegate",
+        continuation(frontend("next", "a", &["first"]), id),
+    );
+    assert!(database
+        .call("authorized_call", next.clone())
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("nodes"));
+    let (path, _) = prepare_history(&scope, id, &cwd, false, None).unwrap();
+    fs::write(path, b"not Pi history\n").unwrap();
+    assert!(database
+        .call("authorized_call", next)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("invalid session header JSON"));
+    let journal = Connection::open(journal).unwrap();
+    assert_eq!(
+        journal
+            .query_row("SELECT count(*) FROM tasks", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
 }
 
 #[test]
@@ -166,7 +475,7 @@ fn worker_capabilities_are_bound_to_worker_and_generation() {
 
 #[test]
 fn pi_final_message_requires_stop_and_nonempty_text() {
-    let message = json!({"role":"assistant","provider":"local","model":"safe","stopReason":"stop","content":[{"type":"thinking","thinking":"private reasoning"},{"type":"text","text":"Final report"}]});
+    let message = json!({"provider":"local","model":"safe","stopReason":"stop","content":[{"type":"thinking","thinking":"private reasoning"},{"type":"text","text":"Final report"}]});
     let (status, result) = pi_result(Some(&message), false, "task", 7, Some(42), &[]);
     assert_eq!(status, "completed");
     assert_eq!(result, "Final report");
@@ -175,10 +484,10 @@ fn pi_final_message_requires_stop_and_nonempty_text() {
 #[test]
 fn pi_error_empty_thinking_tool_and_abort_are_not_success() {
     for message in [
-        json!({"role":"assistant","stopReason":"stop","content":[]}),
-        json!({"role":"assistant","stopReason":"stop","content":[{"type":"thinking","thinking":"private"}]}),
-        json!({"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","name":"bash"}]}),
-        json!({"role":"assistant","stopReason":"error","errorMessage":"400: provider rejected request","content":[]}),
+        json!({"stopReason":"stop","content":[]}),
+        json!({"stopReason":"stop","content":[{"type":"thinking","thinking":"private"}]}),
+        json!({"stopReason":"toolUse","content":[{"type":"toolCall","name":"bash"}]}),
+        json!({"stopReason":"error","errorMessage":"400: provider rejected request","content":[]}),
     ] {
         let (status, result) = pi_result(
             Some(&message),
@@ -221,12 +530,12 @@ fn wait_without_selector_takes_earliest_unacked_child_event() {
     call(
         &mut db,
         "finish",
-        json!({"task_id":"first","generation":1,"status":"completed","result":"one"}),
+        json!({"task_id":"first","generation":1,"status":"completed","result":"one","exited":true}),
     );
     call(
         &mut db,
         "finish",
-        json!({"task_id":"second","generation":1,"status":"completed","result":"two"}),
+        json!({"task_id":"second","generation":1,"status":"completed","result":"two","exited":true}),
     );
     let first = call(
         &mut db,
@@ -262,8 +571,8 @@ fn recovery_is_durable_across_database_reopen() {
     let mut db = Connection::open(&path).unwrap();
     init_schema(&mut db).unwrap();
     assert_eq!(
-        call(&mut db, "task_runtime", json!({"task_id":"uncertain"}))["role"],
-        "alfred"
+        call(&mut db, "task_runtime", json!({"task_id":"uncertain"}))["generation"],
+        9
     );
     assert_eq!(
         call(&mut db, "task_status", json!({"task_id":"uncertain"}))["status"],
@@ -282,14 +591,16 @@ fn recovery_is_durable_across_database_reopen() {
 }
 
 #[test]
-fn role_migration_preserves_legacy_tasks_and_recovery() {
+fn migration_preserves_legacy_rows_without_inventing_session_mappings() {
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute_batch("CREATE TABLE tasks(id TEXT PRIMARY KEY,request_id TEXT UNIQUE NOT NULL,prompt TEXT NOT NULL,status TEXT NOT NULL,result TEXT NOT NULL DEFAULT 'null',anchor TEXT,generation INTEGER NOT NULL DEFAULT 0,wait_request_id TEXT,settled INTEGER NOT NULL DEFAULT 0,owner_worker_id TEXT);
+    db.execute_batch("CREATE TABLE tasks(id TEXT PRIMARY KEY,request_id TEXT UNIQUE NOT NULL,prompt TEXT NOT NULL,status TEXT NOT NULL,result TEXT NOT NULL DEFAULT 'null',anchor TEXT,generation INTEGER NOT NULL DEFAULT 0,wait_request_id TEXT,settled INTEGER NOT NULL DEFAULT 0,owner_worker_id TEXT,obsolete TEXT);
         CREATE TABLE events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT NOT NULL,status TEXT NOT NULL,result TEXT NOT NULL,anchor TEXT,acked INTEGER NOT NULL DEFAULT 0,claimed_by TEXT);
         INSERT INTO tasks(id,request_id,prompt,status,anchor,generation,wait_request_id,settled,owner_worker_id) VALUES
             ('legacy-root','root-req','old root','waiting','branch-a',2,'child-req',1,NULL),
             ('legacy-child','child-req','old child','running',NULL,1,NULL,0,'legacy-root'),
-            ('earlier-child','earlier-req','old completed child','completed',NULL,1,NULL,1,'legacy-root');
+            ('earlier-child','earlier-req','old completed child','completed',NULL,1,NULL,1,'legacy-root'),
+            ('earlier-root','old-req','old completed root','completed','branch-a',1,NULL,1,NULL);
+        UPDATE tasks SET obsolete='historical' WHERE id='earlier-root';
         INSERT INTO events(task_id,status,result,anchor,acked,claimed_by) VALUES
             ('earlier-child','completed','\"evidence\"',NULL,0,'legacy-root');").unwrap();
     init_schema(&mut db).unwrap();
@@ -299,30 +610,40 @@ fn role_migration_preserves_legacy_tasks_and_recovery() {
     let before = call(&mut db, "task_runtime", root.clone());
     assert_eq!(
         before,
-        json!({"status":"waiting","wait_request_id":"child-req","generation":2,"role":"alfred"})
+        json!({"status":"waiting","wait_request_id":"child-req","generation":2})
     );
     let child_before = call(&mut db, "task_runtime", child.clone());
-    assert_eq!(child_before["role"], Value::Null);
+    assert_eq!(child_before["status"], "running");
     for (id, generation, req) in [
         ("legacy-root", 2, "child-req"),
         ("legacy-child", 1, "new-req"),
     ] {
-        let params = json!({"request_id":req,"prompt":"new","role":"oracle"});
+        let params = delegation(req, "opaque");
         assert!(rpc(&mut db, Some((id, generation)), "delegate", params).is_err());
     }
     call(&mut db, "recover", json!({}));
-    let retry = json!({
-        "request_id":"root-req","prompt":"new","anchor":"branch-b","role":"alfred"
-    });
-    let old = rpc(&mut db, None, "delegate", retry).unwrap();
-    assert_eq!(old, json!({"task_id":"legacy-root","created":false}));
+    assert!(rpc(
+        &mut db,
+        None,
+        "delegate",
+        frontend("root-req", "opaque", &["branch-a"])
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("no session mapping"));
+    let mut resume = frontend("new", "opaque", &["branch-a"]);
+    resume["task_id"] = json!("earlier-root");
+    assert!(rpc(&mut db, None, "delegate", resume)
+        .unwrap_err()
+        .to_string()
+        .contains("no session mapping"));
     assert_eq!(
         call(&mut db, "task_runtime", root),
-        json!({"status":"needs_review","wait_request_id":null,"generation":3,"role":"alfred"})
+        json!({"status":"needs_review","wait_request_id":null,"generation":3})
     );
     assert_eq!(
         call(&mut db, "task_runtime", child),
-        json!({"status":"needs_review","wait_request_id":null,"generation":2,"role":null})
+        json!({"status":"needs_review","wait_request_id":null,"generation":2})
     );
     let view = rpc(
         &mut db,
@@ -332,10 +653,30 @@ fn role_migration_preserves_legacy_tasks_and_recovery() {
     )
     .unwrap();
     assert_eq!(view["tasks"][0]["task_id"], "legacy-root");
+    assert_eq!(view["tasks"][1]["task_id"], "earlier-root");
     let event = call(&mut db, "poll", json!({"anchor":1}));
     assert_eq!(
         event["event"]["result"]["unacknowledged_events"][0]["result"],
         "evidence"
+    );
+    let fresh = rpc(&mut db, None, "delegate", frontend("fresh", "opaque", &[])).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT obsolete FROM tasks WHERE id=?",
+            [fresh["task_id"].as_str().unwrap()],
+            |r| r.get::<_, Option<String>>(0)
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT obsolete FROM tasks WHERE id='earlier-root'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "historical"
     );
 }
 
@@ -412,7 +753,7 @@ fn wait_is_immediate_and_child_completion_resumes_same_parent_generation() {
     let finish = call(
         &mut db,
         "finish",
-        json!({"task_id":"child","generation":1,"status":"completed","result":"child result"}),
+        json!({"task_id":"child","generation":1,"status":"completed","result":"child result","exited":true}),
     );
     assert_eq!(finish["resume"][0], "parent");
     assert_eq!(
@@ -455,7 +796,7 @@ fn child_terminal_before_parent_settled_is_rechecked_and_atomically_claimed() {
     assert!(call(
         &mut db,
         "finish",
-        json!({"task_id":"child","generation":1,"status":"completed","result":"done"})
+        json!({"task_id":"child","generation":1,"status":"completed","result":"done","exited":true})
     )["resume"]
         .as_array()
         .unwrap()
@@ -472,6 +813,75 @@ fn child_terminal_before_parent_settled_is_rechecked_and_atomically_claimed() {
             .get::<_, String>(0))
             .unwrap(),
         "parent"
+    );
+}
+
+#[test]
+fn cleared_wait_requests_exit_without_publishing_a_terminal_event() {
+    let mut db = db();
+    let pg = started(&mut db, "parent", "p", None);
+    let cg = started(&mut db, "child", "c", Some("parent"));
+    let peer = Some(("parent", pg));
+    let runtime = json!({"task_id":"parent"});
+    let probe = json!({"worker_id":"parent","generation":pg,"status":"completed","exited":false});
+
+    assert_eq!(
+        rpc(&mut db, peer, "wait", json!({"task_id":"child"})).unwrap()["waiting"],
+        true
+    );
+    assert_eq!(call(&mut db, "settled", probe.clone())["action"], "wait");
+    // A live probe may use a runtime snapshot taken before the child clears the wait.
+    assert_eq!(
+        call(&mut db, "task_runtime", runtime.clone())["wait_request_id"],
+        "c"
+    );
+    assert_eq!(
+        settle_after_exit(&mut db, "child", cg)["resume"],
+        json!(["parent"])
+    );
+    assert_eq!(
+        call(&mut db, "settled", probe),
+        json!({"action":"exit","worker_id":"parent","resume":[]})
+    );
+
+    for status in ["completed", "needs_review"] {
+        for exited in [true, false] {
+            let forged = json!({"task_id":"parent","status":status,"exited":exited});
+            assert!(rpc(&mut db, peer, "settled", forged.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("requires worker exit"));
+            assert!(rpc(&mut db, None, "settled", forged.clone()).is_err());
+            assert!(rpc(&mut db, peer, "finish", forged).is_err());
+        }
+    }
+    assert_eq!(
+        call(&mut db, "task_runtime", runtime.clone()),
+        json!({"status":"running","wait_request_id":null,"generation":pg})
+    );
+    assert_eq!(
+        rpc(&mut db, None, "poll", json!({})).unwrap(),
+        json!({"empty":true})
+    );
+
+    assert_eq!(settle_after_exit(&mut db, "parent", pg)["action"], "finish");
+    assert_eq!(
+        call(&mut db, "task_runtime", runtime)["status"],
+        "completed"
+    );
+    let event = rpc(&mut db, None, "poll", json!({})).unwrap();
+    assert_eq!(event["event"]["status"], "completed");
+    assert_eq!(event["event"]["result"], "done");
+    assert_eq!(settle_after_exit(&mut db, "parent", pg)["action"], "stale");
+    assert_eq!(
+        rpc(
+            &mut db,
+            None,
+            "poll",
+            json!({"anchor":event["event"]["event_id"]})
+        )
+        .unwrap(),
+        json!({"empty":true})
     );
 }
 
@@ -496,7 +906,7 @@ fn recovery_is_transactional_idempotent_and_never_requeues_uncertain_work() {
 }
 
 #[test]
-fn authorization_is_role_scoped_and_cancel_fences_worker_generation() {
+fn authorization_is_connection_scoped_and_cancel_fences_worker_generation() {
     let mut db = db();
     let pg = started(&mut db, "parent", "p", None);
     started(&mut db, "child", "c", Some("parent"));
@@ -529,7 +939,7 @@ fn early_settled_parent_exposes_unawaited_child_state() {
     let terminal = call(
         &mut db,
         "settled",
-        json!({"worker_id":"parent","generation":pg,"result":"parent done"}),
+        json!({"worker_id":"parent","generation":pg,"result":"parent done","exited":true}),
     );
     assert_eq!(terminal["action"], "finish");
     let state = call(&mut db, "task_status", json!({"task_id":"parent"}));

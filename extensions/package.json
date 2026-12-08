@@ -1,0 +1,7 @@
+{
+  "name": "dokana-extensions",
+  "private": true,
+  "dependencies": {
+    "smol-toml": "1.9.1"
+  }
+}

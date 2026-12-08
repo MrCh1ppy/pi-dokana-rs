@@ -1,6 +1,6 @@
 # Dokana Engine
 
-Dokana Engine 是一个用 Rust 编写的本地守护进程。它记录 Pi 的任务委派，并按任务的角色启动独立的 Pi RPC 进程。状态按规范化后的工作目录与 Pi 会话 ID 的组合隔离，不在不同机器间协调。
+Dokana 采用厚 Rust 引擎与薄 TypeScript（TS）扩展。Rust 本地守护进程负责通用的任务持久化、进程监督、连接授权、事件交付和会话历史管理，不定义任何业务角色或角色路由。TS 扩展负责 Pi 接入、角色路由、提示词、工具和模型配置。状态按规范化后的工作目录与 Pi 会话 ID 的组合隔离，不在不同机器间协调。
 
 ## 构建与测试
 
@@ -11,7 +11,7 @@ cargo build --release
 cargo test
 ```
 
-Rust 测试涵盖幂等委派、工作进程等待与恢复之间的竞态、单事件认领、按代次和角色授权、取消时隔离旧代次、仍有未结子任务时提前完成，以及重启恢复。Pi 端到端测试位于 `tests/e2e/`。
+Rust 测试涵盖幂等委派、工作进程等待与恢复之间的竞态、单事件认领、连接权限与任务归属、取消时隔离旧代次、会话续接、仍有未结子任务时提前完成，以及重启恢复。Pi 端到端测试位于 `tests/e2e/`。
 
 ## 八个角色与三层路由
 
@@ -28,7 +28,7 @@ Rust 测试涵盖幂等委派、工作进程等待与恢复之间的竞态、单
 | 3 · 专员 | `deep-worker` | 复杂实现和诊断，如跨模块、并发或持久化问题 | 四个只读工具，加 `bash`、`edit`、`write` |
 | 3 · 专员 | `frontend-worker` | 视觉、交互、响应式设计及前端实现 | 四个只读工具，加 `bash`、`edit`、`write` |
 
-表中列的是模型可调用的工具，不是底层 RPC 方法。扩展按角色注册或启用工具，拒绝越权调用；引擎也会按已认证的身份和任务角色校验委派目标。按下文方式启动时，Pi 使用 `--no-approve`，不逐次弹出工具审批；委派给 `deep-worker` 也无需单独审批。这不扩大用户授权：只读任务不得修改状态，允许使用 `bash` 也不意味着可以超出任务范围。这些限制不是操作系统沙箱。
+表中列的是模型可调用的工具，不是底层 RPC 方法。扩展校验委派目标，并按角色注册或启用工具；引擎只执行通用的连接类型、任务归属与代次检查，不校验业务角色路由。按下文方式启动时，Pi 使用 `--no-approve`，不逐次弹出工具审批；委派给 `deep-worker` 也无需单独审批。这不扩大用户授权：只读任务不得修改状态，允许使用 `bash` 也不意味着可以超出任务范围。这些限制不是操作系统沙箱。
 
 每个角色的系统提示词存放在 [`prompts/`](prompts/) 的 `<角色 ID>.md` 中。扩展在会话启动时从自身目录的上一级读取对应文件；部署时请保留 `extensions/` 与 `prompts/` 的相对位置。提示词缺失或为空时，角色会话启动失败。
 
@@ -50,7 +50,7 @@ model = "provider/search-model"
 thinking = "off"
 ```
 
-Jester 在前台会话启动时通过 `dokana-engine model-config jester` 读取配置，按完整 ID 查找模型，检查档位支持情况并核对 Pi 实际应用的档位；配置、认证或档位有误时，前台报错并关闭会话。守护进程每次启动 Alfred 或专员任务时重新读取该角色的配置，以 `--model` 和 `--thinking` 启动 Pi，并在发送任务提示词前用 RPC `get_state` 核对实际模型和档位。配置缺失、无效或实际值不匹配时，任务进入 `needs_review`，不使用默认模型、不继承前台模型，也不静默降档。
+TS 扩展在 Jester 启动时和每次委派时读取该文件，按完整 ID 查找模型并检查档位支持情况。Jester 的配置、认证或档位有误时，前台报错并关闭会话；目标角色的配置有误时，委派在提交给引擎前报错。Rust 不读取 TOML，只按扩展提交的 `spec` 使用 `--model` 和 `--thinking` 启动 Pi，在发送任务提示词前通过 `get_state` 核对实际模型和档位；启动或核对失败时，任务进入 `needs_review`。不会回退到其他配置文件、默认模型或其他档位，也不会继承前台模型。
 
 ## 接入 Pi 扩展
 
@@ -58,23 +58,32 @@ Jester 在前台会话启动时通过 `dokana-engine model-config jester` 读取
 
 ```sh
 cargo build --offline --locked  # 要求依赖已缓存
+npm ci --prefix extensions --omit=dev --ignore-scripts
 DOKANA_ENGINE="$PWD/target/debug/dokana-engine" \
   pi --no-extensions --no-builtin-tools --no-mcp --no-approve -e "$PWD/extensions/frontend.ts"
 ```
 
-这会启动 Jester 的前台交互会话。委派需要保存 Pi 会话，请勿使用 `--no-session`。扩展会按需运行 `dokana-engine serve --cwd PATH --session SESSION_ID`。这条命令会启动或找到对应作用域内独立运行的守护进程，输出一行 JSON 后退出：
+离线部署时，请在准备发布文件时安装扩展依赖，并随 `prompts/` 一起分发包含本地 `node_modules` 的 `extensions/`。上述 Pi 命令会启动 Jester 的前台交互会话。委派需要保存 Pi 会话，请勿使用 `--no-session`。扩展会按需运行 `dokana-engine serve --cwd PATH --session SESSION_ID`。这条命令会启动或找到对应作用域内独立运行的守护进程，输出一行 JSON 后退出：
 
 ```json
 {"socket":"/run/user/1000/dokana-….sock","token":"…"}
 ```
 
-守护进程将 SQLite WAL 日志和私有令牌保存在 `$XDG_STATE_HOME/dokana/<scope>/`（或 `~/.local/state/dokana/<scope>/`）下。套接字权限为 `0600`；守护进程令牌用于前端连接。请求采用 JSON-RPC 2.0 格式，以换行符分隔。每条连接必须先发送 `hello`。每个工作进程都会收到根据自身工作进程 ID 和代次通过 HMAC 派生的专用权限凭据，不能用它以前端或其他工作进程的身份通过认证。
+守护进程将 SQLite WAL 日志和私有令牌保存在 `$XDG_STATE_HOME/dokana/<scope>/`（或 `~/.local/state/dokana/<scope>/`）下。套接字权限为 `0600`。请求采用 JSON-RPC 2.0 格式，以换行符分隔。每条连接必须先发送 `hello`：`kind: "frontend"` 使用守护进程令牌；`kind: "worker"` 提供 `worker_id`、`generation`（字符串）及按工作进程 ID 和代次通过 HMAC 派生的令牌。工作进程凭据不能用于认证前端或其他工作进程。
 
-前端通过 RPC 调用 `delegate`（参数为 `request_id`、`role`、`prompt` 和可选的 `anchor`）、`task_status`、`cancel`、`poll` 和 `ack`。`anchor` 由前端扩展根据 Pi 历史记录生成，不由模型提供。不传 `task_id` 时，前台的 `task_status` 返回 `{running_count,pending_events,tasks:[{task_id,status,...}]}`，只列出锚点位于当前 Pi 分支上的顶层任务；传入 `task_id` 时也只能查询当前分支可见的任务。工作进程凭据与连接绑定，工作进程的 RPC 状态查询仅限其直接子任务，不代表模型有状态查询工具。状态查询不包含结果、锚点或代次；结果通过 `poll` 或 `wait` 交付。
+底层 RPC 的 `delegate` 接收 `request_id`、`spec: {identity, model, thinking}`、`prompt` 和可选的 `task_id`，不接收业务 `role` 作为委派目标。`identity` 对 Rust 是不透明标识。前端委派还须提供 `anchor` 和 `anchors`，均由扩展根据 Pi 历史生成，不由模型提供。
 
-Alfred 应单独调用 `wait`，不能与其他工具组成同一批调用。它可以传入所委派任务的 `request_id`（推荐，这是稳定的重放键）或 `task_id`，也可以两者都不传，以获取或等待最早尚未确认的子任务。结果未就绪时，`wait` 立即返回 `{waiting:true,terminate:true}`，让 Pi 结束本轮运行，不阻塞守护进程的 RPC 连接。使用相同的 `request_id` 重试 `wait` 会返回同一个已持久化的终态事件，即使先前的同步响应丢失也是如此。
+前端还通过 RPC 调用 `task_status`、`cancel`、`poll` 和 `ack`。不传 `task_id` 时，前台的 `task_status` 返回 `{running_count,pending_events,tasks:[{task_id,status,...}]}`，只列出锚点位于当前 Pi 分支上的顶层任务；传入 `task_id` 时也只能查询当前分支可见的任务。工作进程凭据与连接绑定，工作进程的 RPC 状态查询仅限其直接子任务，不代表模型有状态查询工具。状态查询不包含结果、锚点或代次；结果通过 `poll` 或 `wait` 交付。
 
-守护进程通过 `DOKANA_ROLE` 标明工作进程的角色，并通过 `DOKANA_SOCKET`、`DOKANA_TOKEN`、`DOKANA_WORKER_ID` 和 `DOKANA_GENERATION` 提供连接信息与权限凭据。工作进程禁用扩展自动加载和内置工具，显式加载 `extensions/worker-bridge.ts`；部署到其他位置时，请设置 `DOKANA_WORKER_EXTENSION`。
+## 委派与会话续接
+
+两层模型工具都使用 `delegate({role, prompt, task_id?})`：Jester 可续接 Alfred，Alfred 可续接自己会话下的同角色专员。省略 `task_id` 会为独立工作开启新会话；传入旧 `task_id` 则为原会话创建新一轮。旧 ID 必须是同一委派方会话下、同一角色会话的最新一轮，状态为 `completed` 且 Pi 工作进程已成功退出。Jester 还只能续接当前 Pi 分支可见的任务。
+
+每轮都有新的 `task_id`、`request_id` 和独立的 Pi 工作进程，旧任务记录不变。续接时新进程载入并追加同一份受管 Pi 历史，文件位于作用域下的 `nodes/<首轮 task_id>.jsonl`。历史缺失或无效时不会用空白历史替代；旧版本中没有受管会话映射的任务记录仍保留，但不能续接。
+
+Alfred 应单独调用 `wait`，不能与其他工具组成同一批调用。它可以传入本轮委派返回的 `request_id`（推荐，这是稳定的重放键）或 `task_id`，而不是续接时传入的旧 ID；也可以两者都不传，以获取或等待最早尚未确认的子任务。结果未就绪时，`wait` 立即返回 `{waiting:true,terminate:true}`，让 Pi 结束当前运行，不阻塞守护进程的 RPC 连接。使用相同的 `request_id` 重试 `wait` 会返回同一个已持久化的终态事件，即使先前的同步响应丢失也是如此。
+
+守护进程通过 `DOKANA_IDENTITY` 将 `spec.identity` 传给工作进程，并通过 `DOKANA_SOCKET`、`DOKANA_TOKEN`、`DOKANA_WORKER_ID` 和 `DOKANA_GENERATION` 提供连接信息与权限凭据。工作进程禁用扩展自动加载和内置工具，显式加载 `extensions/worker-bridge.ts`；部署到其他位置时，请设置 `DOKANA_WORKER_EXTENSION`。
 
 在 `agent_settled` 时，监督器以 Pi 1.8 的 `message_end.message` 为准判定结果：只有 `stopReason: "stop"` 且 `content` 中有非空文本块才算成功。监督器会拼接文本块，排除思考块和工具调用块。模型提供商报错、运行中止、输出为空，或停止原因不表示最终完成，都会使任务进入 `needs_review`。诊断信息包括任务 ID、代次、工作进程 PID 和退出信息、提供商与模型、停止原因、内容块类型，以及经过清理的错误和 stderr 信息。API 密钥、令牌和授权信息的值会被遮蔽；提示词、思考内容和原始非文本消息块不会被复制到任务诊断信息中。尚未取得结果的 `wait` 在本轮运行结束时只会让任务进入等待状态，不会被当作任务的最终结果。
 

@@ -1,22 +1,72 @@
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use hmac::{Hmac, Mac};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::Sha256;
 use std::{
-    collections::HashMap, env, os::unix::process::CommandExt, path::PathBuf, process::Stdio,
-    sync::Arc, time::Duration,
+    collections::HashMap,
+    env,
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+    io::{AsyncBufReadExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout, Command},
     sync::{mpsc, Mutex},
 };
 
 use crate::{
     db_actor::Db,
-    model_config::ModelConfig,
-    pi::{pi_result, safe_error, Event, Messages},
+    history,
+    pi::{pi_result, safe_error, verify_startup, worker_state, Event, Messages},
 };
+
+#[derive(Deserialize)]
+struct TaskStart {
+    prompt: String,
+    generation: i64,
+    session_key: String,
+    resume: bool,
+    session_file: Option<String>,
+    spec: TaskSpec,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskSpec {
+    identity: String,
+    model: String,
+    thinking: String,
+}
+
+impl TaskSpec {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.identity.trim().is_empty() && !self.identity.chars().any(char::is_control),
+            "invalid task identity"
+        );
+        ensure!(
+            self.model.split_once('/').is_some_and(|(provider, id)| {
+                !provider.is_empty() && !provider.starts_with('-') && !id.is_empty()
+            }) && !self
+                .model
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control()),
+            "task model must be a provider/model ID"
+        );
+        ensure!(
+            matches!(
+                self.thinking.as_str(),
+                "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+            ),
+            "invalid task thinking level"
+        );
+        Ok(())
+    }
+}
 
 enum WorkerCommand {
     Prompt(String),
@@ -41,6 +91,7 @@ struct WorkerRun<'a> {
 pub(crate) struct Supervisor {
     db: Db,
     cwd: PathBuf,
+    scope: PathBuf,
     socket: PathBuf,
     token: String,
     workers: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<WorkerCommand>>>>,
@@ -59,10 +110,17 @@ pub(crate) fn worker_token(secret: &str, worker_id: &str, generation: i64) -> Re
 }
 
 impl Supervisor {
-    pub(crate) fn new(db: Db, cwd: PathBuf, socket: PathBuf, token: String) -> Self {
+    pub(crate) fn new(
+        db: Db,
+        cwd: PathBuf,
+        scope: PathBuf,
+        socket: PathBuf,
+        token: String,
+    ) -> Self {
         Self {
             db,
             cwd,
+            scope,
             socket,
             token,
             workers: Arc::default(),
@@ -117,7 +175,15 @@ impl Supervisor {
     }
 
     async fn run_task(&self, id: &str) -> Result<()> {
-        let outcome = self.run_task_inner(id).await;
+        let (sender, mut commands) = mpsc::unbounded_channel();
+        {
+            let mut workers = self.workers.lock().await;
+            if workers.contains_key(id) {
+                return Ok(());
+            }
+            workers.insert(id.to_owned(), sender);
+        }
+        let outcome = self.run_task_inner(id, &mut commands).await;
         if let Err(error) = &outcome {
             if let Ok(status) = self.db.call("task_runtime", json!({"task_id":id})).await {
                 if status["status"] == "running" || status["status"] == "waiting" {
@@ -136,26 +202,70 @@ impl Supervisor {
         outcome
     }
 
-    async fn run_task_inner(&self, id: &str) -> Result<()> {
+    async fn run_task_inner(
+        &self,
+        id: &str,
+        commands: &mut mpsc::UnboundedReceiver<WorkerCommand>,
+    ) -> Result<()> {
         let started = self.db.call("start_task", json!({"task_id":id})).await?;
         if started["started"] != true {
             return Ok(());
         }
-        let generation = started["generation"].as_i64().unwrap_or(1);
-        let role = started["role"]
-            .as_str()
-            .filter(|role| !role.is_empty())
-            .ok_or_else(|| anyhow!("start_task did not return a persisted role for task {id}"))?;
-        let config = ModelConfig::load(role)?;
-        let mut child = self
-            .worker_command(id, generation, role, &config)?
-            .spawn()?;
+        let TaskStart {
+            prompt,
+            generation,
+            session_key,
+            resume,
+            session_file,
+            spec,
+        } = serde_json::from_value(started).context("invalid persisted task launch parameters")?;
+        spec.validate()?;
+        let (scope, cwd) = (self.scope.clone(), self.cwd.clone());
+        let (path, expected_session_id) = tokio::task::spawn_blocking(move || {
+            history::prepare_history(&scope, &session_key, &cwd, resume, session_file.as_deref())
+        })
+        .await??;
+        if matches!(
+            commands.try_recv(),
+            Ok(WorkerCommand::Cancel | WorkerCommand::Finish)
+        ) {
+            return Ok(());
+        }
+        let mut child = self.worker_command(id, generation, &spec, &path)?.spawn()?;
         let run = WorkerRun {
             id,
             generation,
             pid: child.id(),
             stderr: capture_stderr(&mut child),
         };
+        let outcome = self
+            .run_worker(
+                &run,
+                &mut child,
+                commands,
+                prompt,
+                &spec,
+                &path,
+                expected_session_id.as_deref(),
+            )
+            .await;
+        if outcome.is_err() {
+            // kill().await also reaps. Fallback publication must not rely on kill_on_drop.
+            child.kill().await.context("stop failed Pi worker")?;
+        }
+        outcome
+    }
+
+    async fn run_worker(
+        &self,
+        run: &WorkerRun<'_>,
+        child: &mut Child,
+        commands: &mut mpsc::UnboundedReceiver<WorkerCommand>,
+        prompt: String,
+        spec: &TaskSpec,
+        path: &Path,
+        expected_session_id: Option<&str>,
+    ) -> Result<()> {
         let mut input = child
             .stdin
             .take()
@@ -167,13 +277,14 @@ impl Supervisor {
                 .ok_or_else(|| anyhow!("worker stdout unavailable"))?,
         )
         .lines();
-        let (sender, mut commands) = mpsc::unbounded_channel();
-        self.workers.lock().await.insert(id.to_owned(), sender);
         // Pi can silently clamp --thinking. Do not send any prompt until it confirms both values.
         let startup = tokio::select! {
             biased;
             next = commands.recv() => match next {
-                Some(WorkerCommand::Cancel | WorkerCommand::Finish) => return Ok(()),
+                Some(WorkerCommand::Cancel | WorkerCommand::Finish) => {
+                    child.kill().await?;
+                    return Ok(());
+                },
                 _ => bail!("unexpected worker command before startup completed"),
             },
             result = tokio::time::timeout(Duration::from_secs(10), worker_state(&mut input, &mut output)) => {
@@ -187,22 +298,25 @@ impl Supervisor {
                 bail!("{error}; Pi worker stderr: {stderr}");
             }
         };
-        verify_worker_config(&state, role, &config)?;
-        let prompt = started["prompt"].as_str().unwrap_or_default().to_owned();
+        verify_startup(
+            &state,
+            &spec.model,
+            &spec.thinking,
+            path,
+            expected_session_id,
+        )?;
         let exit = self
-            .drive_worker(
-                &run,
-                &mut child,
-                &mut input,
-                &mut output,
-                &mut commands,
-                prompt,
-            )
+            .drive_worker(run, child, &mut input, &mut output, commands, prompt)
             .await?;
 
-        // Close stdin but keep stdout and the command receiver alive until the child exits.
+        // Drain shutdown output so Pi cannot block on a full RPC pipe before exiting.
         drop(input);
-        let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        let status = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                status = child.wait() => status,
+                _ = async { while let Ok(Some(_)) = output.next_line().await {} } => child.wait().await,
+            }
+        })
             .await
             .map_err(|_| {
                 anyhow!(
@@ -237,7 +351,11 @@ impl Supervisor {
                     details.insert("stderr".into(), json!(run.stderr.lock().await.clone()));
                 }
             }
-            self.settle_task(&run, &final_status, result).await?;
+            let value = self.settle_task(run, &final_status, result, true).await?;
+            ensure!(
+                matches!(value["action"].as_str(), Some("finish" | "stale")),
+                "store did not finish the exited Pi worker"
+            );
         }
         Ok(())
     }
@@ -246,8 +364,8 @@ impl Supervisor {
         &self,
         id: &str,
         generation: i64,
-        role: &str,
-        config: &ModelConfig,
+        spec: &TaskSpec,
+        path: &Path,
     ) -> Result<Command> {
         let bridge = env::var_os("DOKANA_WORKER_EXTENSION")
             .map(PathBuf::from)
@@ -255,6 +373,7 @@ impl Supervisor {
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("extensions/worker-bridge.ts")
             });
         let mut cmd = Command::new(env::var_os("DOKANA_PI").unwrap_or_else(|| "pi".into()));
+        ensure!(path.to_str().is_some(), "Pi requires a UTF-8 session path");
         cmd.current_dir(&self.cwd)
             .arg("--mode")
             .arg("rpc")
@@ -268,15 +387,17 @@ impl Supervisor {
             .arg("--no-themes")
             .arg("--no-context-files")
             .arg("--no-approve")
+            .arg("--session")
+            .arg(path)
             .arg("--model")
-            .arg(&config.model)
+            .arg(&spec.model)
             .arg("--thinking")
-            .arg(&config.thinking)
+            .arg(&spec.thinking)
             .env("DOKANA_SOCKET", &self.socket)
             .env("DOKANA_TOKEN", worker_token(&self.token, id, generation)?)
             .env("DOKANA_WORKER_ID", id)
             .env("DOKANA_GENERATION", generation.to_string())
-            .env("DOKANA_ROLE", role)
+            .env("DOKANA_IDENTITY", &spec.identity)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -321,21 +442,24 @@ impl Supervisor {
             tokio::select! {
                 line = output.next_line() => {
                     let Some(line) = line? else {
-                        let status = child.wait().await?;
+                        let status = child.try_wait()?.and_then(|status| status.code());
                         let stderr = run.stderr.lock().await.join(" | ");
-                        return Err(anyhow!("Pi worker {:?} RPC stdout closed (exit code {:?}); stderr: {}", run.pid, status.code(), if stderr.is_empty() { "<empty>" } else { &stderr }));
+                        return Err(anyhow!("Pi worker {:?} RPC stdout closed (exit code {:?}); stderr: {}", run.pid, status, if stderr.is_empty() { "<empty>" } else { &stderr }));
                     };
                     if let Event::Settled { message, aborted } = messages.receive(&line)? {
                         let diagnostic = run.stderr.lock().await.clone();
                         let (status, result) = pi_result(message, aborted, run.id, run.generation, run.pid, &diagnostic);
                         let runtime = self.db.call("task_runtime", json!({"task_id":run.id})).await?;
-                        if runtime["wait_request_id"].as_str().is_some() {
-                            let value = self.settle_task(run, &status, result).await?;
-                            if value["action"] == "stale" {
-                                return Ok(WorkerExit::Finish);
-                            }
-                        } else {
+                        if !runtime["wait_request_id"].is_string() {
                             return Ok(WorkerExit::Settle { status, result });
+                        }
+                        // Observe the wait, never submit a terminal result from a live process.
+                        let value = self.settle_task(run, "completed", Value::Null, false).await?;
+                        match value["action"].as_str() {
+                            Some("wait" | "resume") => (),
+                            Some("stale") => return Ok(WorkerExit::Finish),
+                            Some("exit") => return Ok(WorkerExit::Settle { status, result }),
+                            _ => bail!("unexpected action from live Pi settlement"),
                         }
                     }
                 }
@@ -347,54 +471,20 @@ impl Supervisor {
         }
     }
 
-    async fn settle_task(&self, run: &WorkerRun<'_>, status: &str, result: Value) -> Result<Value> {
+    async fn settle_task(
+        &self,
+        run: &WorkerRun<'_>,
+        status: &str,
+        result: Value,
+        exited: bool,
+    ) -> Result<Value> {
         let params = json!({
-            "worker_id":run.id,"generation":run.generation,"status":status,"result":result,
+            "worker_id":run.id,"generation":run.generation,"status":status,"result":result,"exited":exited,
         });
         let value = self.db.call("settled", params).await?;
         self.dispatch(&value).await;
         Ok(value)
     }
-}
-
-async fn worker_state(
-    input: &mut ChildStdin,
-    output: &mut Lines<BufReader<ChildStdout>>,
-) -> Result<Value> {
-    input
-        .write_all(b"{\"id\":\"dokana-startup\",\"type\":\"get_state\"}\n")
-        .await?;
-    while let Some(line) = output.next_line().await? {
-        let Ok(reply) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if reply["type"] == "response" && reply["id"] == "dokana-startup" {
-            ensure!(
-                reply["success"] == true,
-                "Pi rejected startup get_state: {}",
-                reply["error"]
-            );
-            return Ok(reply["data"].clone());
-        }
-    }
-    bail!("Pi exited before confirming startup configuration");
-}
-
-fn verify_worker_config(state: &Value, role: &str, config: &ModelConfig) -> Result<()> {
-    let model = state["model"]["provider"]
-        .as_str()
-        .zip(state["model"]["id"].as_str())
-        .map(|(provider, id)| format!("{provider}/{id}"));
-    let thinking = state["thinkingLevel"].as_str();
-    ensure!(
-        model.as_deref() == Some(&config.model) && thinking == Some(&config.thinking),
-        "Pi selected model={} thinking={} for role {role}; expected model={} thinking={}",
-        model.as_deref().unwrap_or("<missing>"),
-        thinking.unwrap_or("<missing>"),
-        config.model,
-        config.thinking
-    );
-    Ok(())
 }
 
 fn capture_stderr(child: &mut Child) -> Arc<Mutex<Vec<String>>> {
@@ -421,14 +511,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_silent_thinking_or_model_substitution() {
-        let config = ModelConfig {
+    fn launch_spec_accepts_values_not_extra_flags() {
+        let mut spec = TaskSpec {
+            identity: "generic".into(),
             model: "provider/exact".into(),
             thinking: "max".into(),
         };
-        let state = |id, thinking| json!({"model":{"provider":"provider","id":id},"thinkingLevel":thinking});
-        assert!(verify_worker_config(&state("exact", "max"), "oracle", &config).is_ok());
-        assert!(verify_worker_config(&state("exact", "high"), "oracle", &config).is_err());
-        assert!(verify_worker_config(&state("other", "max"), "oracle", &config).is_err());
+        assert!(spec.validate().is_ok());
+        spec.thinking = "--no-session".into();
+        assert!(spec.validate().is_err());
+        spec.thinking = "high".into();
+        spec.model = "--mode/rpc".into();
+        assert!(spec.validate().is_err());
+        assert!(serde_json::from_value::<TaskSpec>(json!({
+            "identity":"generic","model":"provider/exact","thinking":"high","env":{"X":"Y"}
+        }))
+        .is_err());
     }
 }

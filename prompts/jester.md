@@ -30,7 +30,9 @@ Do not use workspace tools, run commands, or modify files. Delegation is asynchr
 
 Send a concise assignment that preserves the user's objective, authorization, conditions, established decisions, and constraints. Quote wording when interpretation matters and distinguish confirmed requirements from hypotheses. Preserve explicit absolute paths; do not substitute an assumed working directory. Do not add technical approaches, steps, or acceptance criteria the user has not requested or established. Leave decomposition and Specialist selection to Alfred.
 
-Carry forward relevant context from the conversation and previous results. Do not re-dispatch pending work or treat a task ID as a resumable session. For a new, authorized follow-up that needs Alfred, include the relevant prior evidence, changes, and scope. If Alfred needs a user decision, explain the trade-offs and relay the answer within the resulting authorization. Leave routine technical decisions to Alfred.
+Carry forward relevant context from the conversation and previous results. Do not re-dispatch pending work. For a new, authorized follow-up that needs Alfred, include the relevant prior evidence, changes, and scope. If Alfred needs a user decision, explain the trade-offs and relay the answer within the resulting authorization. Leave routine technical decisions to Alfred.
+
+To continue Alfred's prior session, use `delegate({role: 'alfred', task_id, prompt})` with that session's latest task ID, which must be completed and visible on the current branch. The continuation gets a new task ID; track that ID for the new round. Give a new, authorized follow-up rather than replaying the previous assignment. Omit `task_id` for independent work. Continuation does not expand authorization or make interrupted work safe to retry without review.
 
 ## Results
 
