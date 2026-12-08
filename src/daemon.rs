@@ -4,7 +4,10 @@ use sha2::{Digest, Sha256};
 use std::{
     env, fs,
     io::Read,
-    os::{fd::AsRawFd, unix::fs::PermissionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -108,4 +111,78 @@ pub(crate) async fn serve(cwd: PathBuf, session: String) -> Result<()> {
             let _ = protocol::client(stream, &db, &token, &workers).await;
         });
     }
+}
+
+pub(crate) async fn watch(cwd: PathBuf, session: String, credential_file: PathBuf) -> Result<()> {
+    let metadata = fs::symlink_metadata(&credential_file).context("inspect viewer credential")?;
+    if !metadata.is_file()
+        || metadata.permissions().mode() & 0o777 != 0o600
+        || metadata.uid() != unsafe { libc::geteuid() }
+    {
+        anyhow::bail!("viewer credential must be an owner-only regular file");
+    }
+    let parent = credential_file
+        .parent()
+        .ok_or_else(|| anyhow!("credential directory missing"))?;
+    let parent_metadata = fs::symlink_metadata(parent)?;
+    if !parent_metadata.is_dir()
+        || parent_metadata.permissions().mode() & 0o777 != 0o700
+        || parent_metadata.uid() != unsafe { libc::geteuid() }
+    {
+        anyhow::bail!("viewer credential directory must be owner-only");
+    }
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut credential_handle = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&credential_file)
+        .context("open viewer credential without following symlinks")?;
+    let file_metadata = credential_handle.metadata()?;
+    if !file_metadata.is_file()
+        || file_metadata.permissions().mode() & 0o777 != 0o600
+        || file_metadata.uid() != unsafe { libc::geteuid() }
+        || file_metadata.len() > 256
+    {
+        anyhow::bail!("viewer credential must be an owner-only regular file");
+    }
+    use std::io::Read;
+    let mut credential = String::new();
+    credential_handle.read_to_string(&mut credential)?;
+    fs::remove_file(&credential_file).context("consume viewer credential")?;
+    let viewer_token = credential.trim();
+    if viewer_token.is_empty() || viewer_token.len() > 256 {
+        anyhow::bail!("invalid viewer credential");
+    }
+    let socket = socket_path(&cwd, &session)?;
+    if !socket.exists() {
+        anyhow::bail!("engine is not running for this session");
+    }
+    let socket = socket.to_string_lossy().into_owned();
+    let stream = UnixStream::connect(&socket).await?;
+    let (read, mut write) = stream.into_split();
+    let mut lines = tokio::io::BufReader::new(read).lines();
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    write.write_all(serde_json::to_string(&json!({"jsonrpc":"2.0","id":1,"method":"hello","params":{"role":"viewer","token":viewer_token}}))?.as_bytes()).await?;
+    write.write_all(b"\n").await?;
+    let line = lines
+        .next_line()
+        .await?
+        .ok_or_else(|| anyhow!("viewer hello disconnected"))?;
+    let response: serde_json::Value = serde_json::from_str(&line)?;
+    if response.get("error").is_some() {
+        return Err(anyhow!("viewer authentication rejected"));
+    }
+    let read = lines.into_inner().into_inner();
+    let stream = write
+        .reunite(read)
+        .map_err(|_| anyhow!("failed to reunite viewer connection"))?;
+    crate::viewer::run(stream, viewer_token.to_owned()).await
+}
+
+fn socket_path(cwd: &Path, session: &str) -> Result<PathBuf> {
+    let digest = scope(cwd, session)?;
+    Ok(env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir)
+        .join(format!("dokana-{digest}.sock")))
 }

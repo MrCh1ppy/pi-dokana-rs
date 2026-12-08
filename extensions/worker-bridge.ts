@@ -72,7 +72,7 @@ export default function (pi: ExtensionAPI) {
     description: "Queue a bounded subtask. Use the returned request_id with wait to obtain the result.",
     async execute(callId, { prompt }, signal, _update, ctx) {
       const request_id = requestId(ctx, callId, "delegate");
-      const reply = object(await client.call("delegate", { request_id, prompt: text(prompt, "prompt").trim() }, signal));
+      const reply = object(await client.call("delegate", { request_id, prompt: text(prompt, "prompt") }, signal));
       return result({ task_id: text(reply?.task_id, "task_id"), request_id });
     },
   });

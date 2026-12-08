@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use rusqlite::{params, Connection, Row, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -187,11 +187,13 @@ fn task_status(db: &Connection, p: &Value) -> Result<Value> {
     let tx = db.unchecked_transaction()?;
     let worker = p["worker_id"].as_str();
     let mut stmt = if worker.is_some() {
-        tx.prepare("SELECT id,status FROM tasks WHERE owner_worker_id=? ORDER BY rowid")?
+        tx.prepare("SELECT id,status,created_at,wait_request_id FROM tasks WHERE owner_worker_id=? ORDER BY rowid")?
     } else if !p.get("anchors").is_some() && p["task_id"].is_string() {
-        tx.prepare("SELECT id,status FROM tasks WHERE id=? ORDER BY rowid")?
+        tx.prepare(
+            "SELECT id,status,created_at,wait_request_id FROM tasks WHERE id=? ORDER BY rowid",
+        )?
     } else {
-        tx.prepare("SELECT id,status FROM tasks WHERE anchor IN (SELECT value FROM json_each(?)) ORDER BY rowid")?
+        tx.prepare("SELECT id,status,created_at,wait_request_id FROM tasks WHERE anchor IN (SELECT value FROM json_each(?)) ORDER BY rowid")?
     };
     let anchors_value = p
         .get("anchors")
@@ -201,28 +203,58 @@ fn task_status(db: &Connection, p: &Value) -> Result<Value> {
     let anchors = serde_json::to_string(&anchors_value)?;
     let rows = if let Some(worker) = worker {
         stmt.query_map([worker], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?
     } else if !p.get("anchors").is_some() && p["task_id"].is_string() {
         stmt.query_map([p["task_id"].as_str().unwrap()], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?
     } else {
         stmt.query_map([anchors.clone()], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
     drop(stmt);
     let requested = p["task_id"].as_str();
     let mut tasks = Vec::new();
-    for (id, status) in rows {
+    for (id, status, created_at, wait_request_id) in rows {
         if requested.is_some_and(|wanted| wanted != id) {
             continue;
         }
-        let mut task = json!({"task_id":id,"status":status});
+        let active_children: i64 = tx.query_row(
+            "SELECT count(*) FROM tasks WHERE owner_worker_id=? AND status IN ('queued','running','waiting','waiting_child','resuming')",
+            [&id],
+            |r| r.get(0),
+        )?;
+        let now: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+        let waiting_on_task_id = waiting_child(&tx, &id, wait_request_id.as_deref())?;
+        let mut task = json!({
+            "task_id":id,
+            "status":status,
+            "created_at":created_at,
+            "elapsed_secs":now.saturating_sub(created_at).max(0) as u64,
+            "active_children":active_children,
+            "waiting_on":wait_request_id,
+            "waiting_on_task_id":waiting_on_task_id,
+        });
         let unawaited = unawaited_children(&tx, &id)?;
         if !unawaited.is_empty() {
             task["unawaited"] = json!(unawaited);
@@ -531,6 +563,23 @@ fn request_id_for_task(db: &Connection, task: &str) -> rusqlite::Result<String> 
     db.query_row("SELECT request_id FROM tasks WHERE id=?", [task], |r| {
         r.get(0)
     })
+}
+
+pub(crate) fn waiting_child(
+    db: &Connection,
+    parent: &str,
+    request_id: Option<&str>,
+) -> rusqlite::Result<Option<String>> {
+    let Some(request_id) = request_id else {
+        return Ok(None);
+    };
+    // Children with their own anchor are routed as roots, not into this parent's history.
+    db.query_row(
+        "SELECT id FROM tasks WHERE request_id=? AND owner_worker_id=? AND anchor IS NULL",
+        params![request_id, parent],
+        |r| r.get(0),
+    )
+    .optional()
 }
 
 fn unawaited_children(db: &Connection, owner: &str) -> rusqlite::Result<Vec<Value>> {

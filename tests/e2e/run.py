@@ -431,7 +431,9 @@ def completed(pi, rpc, task, marker):
         assert status == "completed", status
         if anchor:
             row = rpc("task_status", task_id=task)
-            assert row == {"task_id": task, "status": "completed"}, row
+            assert row["task_id"] == task and row["status"] == "completed", row
+            assert row["created_at"] > 0 and row["elapsed_secs"] >= 0, row
+            assert row["active_children"] == 0 and row["waiting_on"] is None, row
         with journal(pi) as db:
             (payload,) = db.execute("SELECT result FROM events WHERE task_id=?", (task,)).fetchone()
         assert json.loads(payload) == marker, payload
@@ -500,7 +502,9 @@ def result_frames(binary, engine):
                 if job.endswith("-text"):
                     assert worker["stopReason"] == "stop" and any(p["type"] == "text" for p in worker["content"]), worker
                     assert text(worker) == expected, worker
-                    assert row == {"task_id": task, "status": "completed"}, row
+                    assert row["task_id"] == task and row["status"] == "completed", row
+                    assert row["created_at"] > 0 and row["elapsed_secs"] >= 0, row
+                    assert row["active_children"] == 0 and row["waiting_on"] is None, row
                     assert details["status"] == "completed" and details["result"] == expected, details
                     assert body == expected, f"foreground did not show the final text verbatim: {body!r}"
                 else:
@@ -561,10 +565,12 @@ def concurrent(binary, engine):
 
 def hot_wait(binary, engine):
     parent = "e2e-job-parent"
-    child = Gate("e2e-job-child")
+    child = Gate("e2e-job-child AWS_SECRET_ACCESS_KEY=viewer-env-secret Authorization: Bearer viewer-secret https://user:pass@example.test/?api_key=viewer-url-secret")
     parent_result = "e2e-result-parent"
     parent_pids = []
     receipt = {}
+    viewer_endpoint = {}
+    viewer_grant = {}
 
     def reply(request, port):
         messages, users, tools = split_messages(request)
@@ -576,6 +582,16 @@ def hot_wait(binary, engine):
         parent_pids.append(pid)
         if len(parent_pids) == 1:
             assert users == [parent] and "delegate" in tools, request
+            with journal(pi) as db:
+                row = db.execute("SELECT anchor FROM tasks WHERE prompt=? ORDER BY rowid DESC LIMIT 1", (parent,)).fetchone()
+            assert row and row[0], "parent branch anchor missing before its first worker prompt"
+            anchor = row[0]
+            viewer_endpoint.update(json.loads(subprocess.check_output(
+                [pi.env["DOKANA_ENGINE"], "serve", "--cwd", pi.cwd, "--session", pi.session_id],
+                cwd=pi.cwd, env=pi.env, text=True, timeout=10)))
+            with observe(pi) as (rpc, _):
+                viewer_grant.update(rpc("viewer_scope", anchors=[anchor]))
+                viewer_grant["anchor"] = anchor
             return tool("e2e_child", "delegate", prompt=child.job)
         assert pid == parent_pids[0], f"parent did not stay hot: {parent_pids}"
         last = messages[-1]
@@ -618,11 +634,133 @@ def hot_wait(binary, engine):
             assert len(parent_pids) == 2 and parent_pids[0] not in (child_pid, pi.proc.pid), parent_pids
             assert Path(f"/proc/{parent_pids[0]}").exists(), "parent exited while waiting for child"
             with observe(pi) as (rpc, _):
+                waiting_row = rpc("task_status", task_id=parent_id)
+                assert waiting_row["status"] == "waiting" and waiting_row["active_children"] == 1, waiting_row
+                assert waiting_row["created_at"] > 0 and waiting_row["elapsed_secs"] >= 0, waiting_row
+                assert waiting_row["waiting_on"] == receipt["request_id"], waiting_row
+                assert viewer_grant["expires_in"] == 600 and viewer_grant["token"], viewer_grant
+                viewer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                viewer.settimeout(5)
+                viewer.connect(viewer_endpoint["socket"])
+                peer = viewer.makefile("rwb")
+                peer.write(json.dumps({"jsonrpc":"2.0","id":1,"method":"hello",
+                                       "params":{"role":"viewer","token":viewer_grant["token"]}}).encode()+b"\n")
+                peer.flush()
+                assert json.loads(peer.readline())["result"]["ok"] is True
+                with tempfile.TemporaryDirectory(prefix="dokana-viewer-e2e-") as credential_dir:
+                    os.chmod(credential_dir, 0o700)
+                    credential_file = Path(credential_dir) / "scope"
+                    credential_file.write_text(viewer_grant["token"])
+                    credential_file.chmod(0o600)
+                    watch_env = {key: value for key, value in pi.env.items()
+                                 if key not in ("DOKANA_TOKEN", "DOKANA_SOCKET")}
+                    watch = subprocess.Popen(
+                        [pi.env["DOKANA_ENGINE"], "watch", "--cwd", pi.cwd, "--session", pi.session_id,
+                         "--viewer-credential-file", str(credential_file)],
+                        cwd=pi.cwd, env=watch_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    until("watch consumes its short-lived credential file", lambda: True if not credential_file.exists() else None)
+                    command_line = Path(f"/proc/{watch.pid}/cmdline").read_bytes()
+                    environment = Path(f"/proc/{watch.pid}/environ").read_bytes()
+                    assert viewer_grant["token"].encode() not in command_line + environment
+                    displayed = ""
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline and "delegated" not in displayed:
+                        ready, _, _ = select.select([watch.stdout], [], [], 0.2)
+                        if ready:
+                            displayed += os.read(watch.stdout.fileno(), 4096).decode(errors="replace")
+                    print("watch credential-file display:", displayed.strip())
+                    assert "delegated" in displayed and "子任务已委派" in displayed, displayed
+                    assert "Authorization" not in displayed and "viewer-secret" not in displayed, displayed
+                    assert "viewer-env-secret" not in displayed and "viewer-url-secret" not in displayed, displayed
+                peer.write(json.dumps({"jsonrpc":"2.0","id":2,"method":"observe",
+                                       "params":{"cursor":0,"anchors":["forged-sibling"]}}).encode()+b"\n")
+                peer.flush()
+                initial_page = json.loads(peer.readline())["result"]
+                assert initial_page["snapshot"] is not None
+                cursor = initial_page["next_cursor"]
+                peer.write(json.dumps({"jsonrpc":"2.0","id":3,"method":"viewer_wait",
+                                       "params":{"cursor":cursor,"token":viewer_grant["token"],"timeout_ms":10000}}).encode()+b"\n")
+                peer.flush()
                 child.release.set()
                 completed(pi, rpc, parent_id, parent_result)
+                completed_row = rpc("task_status", task_id=parent_id)
+                assert completed_row["active_children"] == 0 and completed_row["waiting_on"] is None, completed_row
+                notification = json.loads(peer.readline())
+                assert notification.get("result", {}).get("changed") is True, notification
+                peer.write(json.dumps({"jsonrpc":"2.0","id":4,"method":"observe",
+                                       "params":{"cursor":cursor}}).encode()+b"\n")
+                peer.flush()
+                events = json.loads(peer.readline())["result"]["events"]
+                all_events = initial_page["events"] + events
+                kinds = [event["type"] for event in all_events]
+                assert "delegated" in kinds and "running" in kinds and "waiting" in kinds and "resumed" in kinds and "terminal" in kinds, events
+                assert all(event["root_id"] == parent_id for event in all_events), all_events
+                child_events = [event for event in all_events if event["task_id"] != parent_id]
+                assert any(event["type"] == "delegated" for event in child_events), events
+                assert any(event["type"] == "running" for event in child_events), events
+                tool_starts = [event for event in all_events if event["type"] == "tool_started"]
+                tool_ends = [event for event in all_events if event["type"] in ("tool_finished", "tool_failed")]
+                assert tool_starts and tool_ends, events
+                matched_calls = {event["call_id"] for event in tool_starts} & {event["call_id"] for event in tool_ends}
+                assert matched_calls, events
+                assert all(event["duration_ms"] is not None and event["duration_ms"] >= 0 for event in tool_ends), events
+                assert all(event["payload"] in ("读取文件", "写入文件", "编辑文件", "执行命令", "搜索工作区", "等待子任务", "查询任务状态", "取消任务", "接收任务事件", "确认任务事件", "其他工具") for event in tool_starts + tool_ends), events
+                assert any(event["type"] == "delegated" and event["payload"] == child.job for event in child_events), child_events
+                assert any(event["type"] == "waiting" and event["wait_target"] == receipt["task_id"] for event in all_events), all_events
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and "terminal" not in displayed:
+                    ready, _, _ = select.select([watch.stdout], [], [], 0.2)
+                    if ready:
+                        displayed += os.read(watch.stdout.fileno(), 4096).decode(errors="replace")
+                assert "resumed" in displayed and "terminal" in displayed, displayed
+                assert "tool_started" in displayed and "tool_finished" in displayed, displayed
+                assert "Authorization" not in displayed and "viewer-secret" not in displayed, displayed
+                assert "viewer-env-secret" not in displayed and "viewer-url-secret" not in displayed, displayed
+                watch.kill()
+                watch.wait(timeout=5)
+                print("watch lifecycle display tail:", displayed.strip().splitlines()[-4:])
+                peer.write(json.dumps({"jsonrpc":"2.0","id":5,"method":"delegate",
+                                       "params":{"request_id":"viewer-write","prompt":"no","anchor":viewer_grant["anchor"]}}).encode()+b"\n")
+                peer.flush()
+                rejected = json.loads(peer.readline())
+                assert "error" in rejected, rejected
+                replacement = rpc("viewer_scope", anchors=["sibling-branch"])
+                replacement_viewer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                replacement_viewer.settimeout(5)
+                replacement_viewer.connect(viewer_endpoint["socket"])
+                replacement_peer = replacement_viewer.makefile("rwb")
+                replacement_peer.write(json.dumps({"jsonrpc":"2.0","id":1,"method":"hello",
+                                                    "params":{"role":"viewer","token":replacement["token"]}}).encode()+b"\n")
+                replacement_peer.flush()
+                assert json.loads(replacement_peer.readline())["result"]["ok"] is True
+                replacement_peer.write(json.dumps({"jsonrpc":"2.0","id":2,"method":"observe",
+                                                   "params":{"cursor":0,"anchors":[viewer_grant["anchor"]]}}).encode()+b"\n")
+                replacement_peer.flush()
+                replacement_page = json.loads(replacement_peer.readline())["result"]
+                assert replacement_page["events"] == [] and replacement_page["snapshot"] == [], replacement_page
+                peer.write(json.dumps({"jsonrpc":"2.0","id":5,"method":"observe",
+                                       "params":{"cursor":0}}).encode()+b"\n")
+                peer.flush()
+                assert "error" in json.loads(peer.readline()), "branch replacement did not revoke the old viewer"
+                cleared = rpc("viewer_scope", anchors=[])
+                assert cleared["token"] != replacement["token"]
+                replacement_peer.close(); replacement_viewer.close()
+                peer.close(); viewer.close()
             assert len(parent_pids) == 4, parent_pids
         finally:
             child.release.set()
+    with tempfile.TemporaryDirectory(prefix="dokana-no-daemon-e2e-") as isolated_cwd:
+        with tempfile.TemporaryDirectory(prefix="dokana-no-daemon-credential-") as credential_dir:
+            os.chmod(credential_dir, 0o700)
+            credential_file = Path(credential_dir) / "scope"
+            credential_file.write_text("one-time-invalid-token")
+            credential_file.chmod(0o600)
+            result = subprocess.run(
+                [str(engine), "watch", "--cwd", isolated_cwd, "--session", "no-daemon",
+                 "--viewer-credential-file", str(credential_file)],
+                text=True, capture_output=True, timeout=5)
+            assert result.returncode != 0 and "engine is not running" in result.stderr, result
+            assert not credential_file.exists(), "watch must consume its short-lived credential file"
     print(f"PASS synchronous delegation: child {child_pid} result woke hot parent {parent_pids[0]} with a new prompt")
 
 
@@ -662,8 +800,11 @@ def two_child_wait(binary, engine):
         if step == 3:
             assert last.get("tool_call_id") == "two_status_direct", last
             status = json.loads(text(last))
-            assert status == {"running_count": 1, "pending_events": 0,
-                              "tasks": [{"task_id": receipts[a]["task_id"], "status": "running"}]}, status
+            assert status["running_count"] == 1 and status["pending_events"] == 0, status
+            assert len(status["tasks"]) == 1, status
+            row = status["tasks"][0]
+            assert row["task_id"] == receipts[a]["task_id"] and row["status"] == "running", row
+            assert row["created_at"] > 0 and row["elapsed_secs"] >= 0, row
             return tool("two_delegate_b", "delegate", prompt=b.job)
         if step == 4:
             receipts[b] = take(last, "two_delegate_b")
@@ -793,13 +934,21 @@ def branch(binary, engine):
             pi.navigate(seed)
             sibling_id = pi.submit(sibling.job)
             sibling.started(pi)
-            own = {"task_id": sibling_id, "status": "running"}
-            for args, expected in [({"task_id": sibling_id}, own), ({}, {
-                    "running_count": 1, "pending_events": 0, "tasks": [own]})]:
+            for args in ({"task_id": sibling_id}, {}):
                 event = branch_tool("task_status", **args)
-                assert not event["isError"] and event["result"]["details"] == expected, event
-                assert json.loads(text(event["result"])) == expected, event
-                print(f"task_status frontend {args or 'list'}: {expected}")
+                assert not event["isError"], event
+                observed = event["result"]["details"]
+                if args:
+                    assert observed["task_id"] == sibling_id and observed["status"] == "running", observed
+                    assert observed["created_at"] > 0 and observed["elapsed_secs"] >= 0, observed
+                else:
+                    assert observed["running_count"] == 1 and observed["pending_events"] == 0, observed
+                    assert len(observed["tasks"]) == 1, observed
+                    row = observed["tasks"][0]
+                    assert row["task_id"] == sibling_id and row["status"] == "running", row
+                    assert row["created_at"] > 0 and row["elapsed_secs"] >= 0, row
+                assert json.loads(text(event["result"])) == observed, event
+                print(f"task_status frontend {args or 'list'}: {observed}")
             for name in ("task_status", "cancel"):
                 event = branch_tool(name, task_id=owner_id)
                 assert event["isError"] and "task is not on this branch" in text(event["result"]), event
@@ -816,8 +965,9 @@ def branch(binary, engine):
                 with journal(pi) as db:
                     (sibling_anchor,) = db.execute("SELECT anchor FROM tasks WHERE id=?", (sibling_id,)).fetchone()
                 pending = rpc("task_status", anchors=[sibling_anchor])
-                assert pending == {"running_count": 0, "pending_events": 1,
-                                   "tasks": [{"task_id": sibling_id, "status": "completed"}]}, pending
+                assert pending["running_count"] == 0 and pending["pending_events"] == 1, pending
+                assert len(pending["tasks"]) == 1, pending
+                assert pending["tasks"][0]["task_id"] == sibling_id and pending["tasks"][0]["status"] == "completed", pending
                 busy_release.set()
                 pi.assistant("e2e branch busy turn finished", busy_start)
                 pi.settled(busy_start)
@@ -830,8 +980,9 @@ def branch(binary, engine):
                     return row if row.get("pending_events") == 0 else None
                 cleared = until("task_status pending event count reaches zero after ACK", pending_cleared,
                                pi.diagnostics)
-                assert cleared == {"running_count": 0, "pending_events": 0,
-                                   "tasks": [{"task_id": sibling_id, "status": "completed"}]}, cleared
+                assert cleared["running_count"] == 0 and cleared["pending_events"] == 0, cleared
+                assert len(cleared["tasks"]) == 1, cleared
+                assert cleared["tasks"][0]["task_id"] == sibling_id and cleared["tasks"][0]["status"] == "completed", cleared
                 assert all(owner.marker not in text(e.get("message", {})) for e in pi.events[start:]), pi.diagnostics()
                 owner_event = rpc("poll")["event"]
                 assert owner_event["task_id"] == owner_id, "owner event must remain pending on sibling branch"
@@ -949,7 +1100,11 @@ def recovery(binary, engine):
         with observe(pi) as (rpc, daemon_pid):
             before = rpc("task_status", task_id=task)
             old_generation = generation()
-            assert before == {"task_id": task, "status": "running"} and old_generation > 0, before
+            with journal(pi) as db:
+                (anchor,) = db.execute("SELECT anchor FROM tasks WHERE id=?", (task,)).fetchone()
+            old_viewer_token = rpc("viewer_scope", anchors=[anchor])["token"]
+            assert before["task_id"] == task and before["status"] == "running" and old_generation > 0, before
+            assert before["created_at"] > 0 and before["elapsed_secs"] >= 0, before
             assert daemon_pid != pi.proc.pid and daemon_pid in descendants(), daemon_pid
             with watch_process(daemon_pid) as daemon:
                 signal.pidfd_send_signal(daemon, signal.SIGKILL)
@@ -960,6 +1115,18 @@ def recovery(binary, engine):
                 pass
         with observe(pi) as (rpc, new_pid):
             assert new_pid != daemon_pid, "reconnect did not find a new daemon"
+            endpoint = json.loads(subprocess.check_output(
+                [pi.env["DOKANA_ENGINE"], "serve", "--cwd", pi.cwd, "--session", pi.session_id],
+                cwd=pi.cwd, env=pi.env, text=True, timeout=10))
+            viewer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            viewer.settimeout(5)
+            viewer.connect(endpoint["socket"])
+            with viewer.makefile("rwb") as peer:
+                peer.write(json.dumps({"jsonrpc":"2.0","id":1,"method":"hello",
+                                       "params":{"role":"viewer","token":old_viewer_token}}).encode()+b"\n")
+                peer.flush()
+                assert "error" in json.loads(peer.readline()), "daemon restart retained the old viewer token"
+            viewer.close()
             row = rpc("task_status", task_id=task)
             fenced_generation = old_generation + 1  # Startup invalidates the old worker capability.
             assert row["task_id"] == task and row["status"] == "needs_review", row

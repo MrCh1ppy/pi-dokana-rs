@@ -31,6 +31,7 @@ pub(crate) async fn client(
     let mut authorized = false;
     let mut role: Option<String> = None;
     let mut identity: Option<(String, i64)> = None;
+    let mut viewer_credential: Option<String> = None;
     while let Some(line) = lines.next_line().await? {
         let req: Request = match serde_json::from_str(&line) {
             Ok(r) => r,
@@ -38,7 +39,9 @@ pub(crate) async fn client(
         };
         let p = req.params;
         let result = if !authorized {
-            if req.method == "hello" && matches!(p["role"].as_str(), Some("frontend" | "worker")) {
+            if req.method == "hello"
+                && matches!(p["role"].as_str(), Some("frontend" | "worker" | "viewer"))
+            {
                 let valid_worker = if p["role"] == "worker" {
                     let id = p["worker_id"].as_str().unwrap_or_default();
                     let generation = p["generation"].as_str().and_then(|v| v.parse::<i64>().ok());
@@ -57,6 +60,11 @@ pub(crate) async fn client(
                             .await
                             .map(|v| v["valid"] == true)
                             .unwrap_or(false)
+                } else if p["role"] == "viewer" {
+                    db.call("viewer_valid", json!({"token":p["token"]}))
+                        .await
+                        .map(|v| v["valid"] == true)
+                        .unwrap_or(false)
                 } else {
                     p["token"] == token
                 };
@@ -71,6 +79,9 @@ pub(crate) async fn client(
                                 .and_then(|v| v.parse().ok())
                                 .unwrap_or_default(),
                         ));
+                    }
+                    if p["role"] == "viewer" {
+                        viewer_credential = p["token"].as_str().map(str::to_owned);
                     }
                     role = p["role"].as_str().map(str::to_owned);
                     authorized = true;
@@ -90,15 +101,52 @@ pub(crate) async fn client(
                     auth[key] = v.clone();
                 }
             }
-            let permitted = db
-                .call("authorize", auth)
-                .await
-                .map(|v| v["valid"] == true)
-                .unwrap_or(false);
+            let permitted = if role.as_deref() == Some("viewer") {
+                if matches!(
+                    req.method.as_str(),
+                    "viewer_snapshot" | "viewer_wait" | "observe"
+                ) {
+                    if let Some(credential) = viewer_credential.as_deref() {
+                        db.call("viewer_valid", json!({"token":credential}))
+                            .await
+                            .map(|v| v["valid"] == true)
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else if role.as_deref() == Some("frontend") && req.method == "viewer_scope" {
+                true
+            } else {
+                db.call("authorize", auth)
+                    .await
+                    .map(|v| v["valid"] == true)
+                    .unwrap_or(false)
+            };
             if !permitted {
                 Err("method not authorized for this connection role or generation".into())
             } else {
                 match req.method.as_str() {
+                    "viewer_scope" if role.as_deref() == Some("frontend") => {
+                        db.call("viewer_scope", p).await.map_err(|e| e.to_string())
+                    }
+                    "viewer_revoke" if role.as_deref() == Some("frontend") => {
+                        db.call("viewer_revoke", p).await.map_err(|e| e.to_string())
+                    }
+                    "viewer_scope" | "viewer_revoke" => Err("frontend role required".into()),
+                    "viewer_snapshot" | "observe" | "viewer_wait"
+                        if role.as_deref() == Some("viewer") =>
+                    {
+                        let mut params = p;
+                        if let Some(credential) = &viewer_credential {
+                            params["token"] = json!(credential);
+                        }
+                        db.call(&req.method, params)
+                            .await
+                            .map_err(|e| e.to_string())
+                    }
                     "delegate" | "task_status" | "wait" | "cancel" | "ack" | "poll" | "settled" => {
                         let method = req.method;
                         let mut params = p;

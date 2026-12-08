@@ -271,6 +271,7 @@ impl Supervisor {
         prompt: String,
     ) -> Result<WorkerExit> {
         let mut messages = Messages::default();
+        let mut tool_activity = crate::pi::ToolActivityTracker::default();
         let mut command = Some(WorkerCommand::Prompt(prompt));
         loop {
             if let Some(next) = command.take() {
@@ -290,6 +291,18 @@ impl Supervisor {
                         let stderr = run.stderr.lock().await.join(" | ");
                         return Err(anyhow!("Pi worker {:?} RPC stdout closed (exit code {:?}); stderr: {}", run.pid, status.code(), if stderr.is_empty() { "<empty>" } else { &stderr }));
                     };
+                    for activity in tool_activity.receive(&line) {
+                        // Tool names are mapped to fixed summaries. Arguments and
+                        // results remain inside the worker process.
+                        let _ = self.db.call("viewer_activity", json!({
+                            "task_id":run.id,
+                            "kind":activity.kind,
+                            "payload":activity.payload,
+                            "call_id":activity.call_id,
+                            "duration_ms":activity.duration_ms,
+                            "outcome":activity.outcome,
+                        })).await;
+                    }
                     if let Event::Settled { message, aborted } = messages.receive(&line)? {
                         let diagnostic = run.stderr.lock().await.clone();
                         let (status, result) = pi_result(message, aborted, run.id, run.generation, run.pid, &diagnostic);
