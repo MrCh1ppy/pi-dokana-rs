@@ -3,6 +3,7 @@ import { createInterface } from "node:readline";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { SPECIALIST_ROLES, cancelTool, delegateTool, delegation, engineClient, lockRole, object, requestId, result,
   statusTool, syncHistory, text, unpackEvent, type Peer, type TaskEvent } from "./shared.ts";
+import { registerWorkspaceTools } from "./workspace-tools.ts";
 
 const REQUEST = "dokana:request", RESULT = "dokana:result";
 
@@ -127,7 +128,8 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  lockRole(pi, ["delegate", "task_status", "cancel"], "alfred", async (ctx) => {
+  registerWorkspaceTools(pi);
+  lockRole(pi, ["delegate", "task_status", "cancel", "ls", "find_exact"], "alfred", async (ctx) => {
     close();
     try {
       // Load inside session_start so missing/broken model code cannot disable the extension itself.

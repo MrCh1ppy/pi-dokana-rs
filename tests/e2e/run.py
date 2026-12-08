@@ -29,7 +29,7 @@ SPECIALISTS = (*READ_ONLY, *WRITABLE)
 THINKING = {"alfred": "medium", **dict.fromkeys(READ_ONLY, "low"),
             **dict.fromkeys(WRITABLE, "high")}
 READ_TOOLS = {"read", "grep", "find", "ls"}
-FRONTEND_TOOLS = {"delegate", "task_status", "cancel"}
+FRONTEND_TOOLS = {"delegate", "task_status", "cancel", "ls", "find_exact"}
 ROLE_TOOLS = {"alfred": {"delegate", "wait"},
               **dict.fromkeys(READ_ONLY, READ_TOOLS), **dict.fromkeys(WRITABLE, READ_TOOLS | {"bash", "edit", "write"})}
 TIMEOUT = 20
@@ -138,7 +138,7 @@ def check_role(request, role, *, frontend):
     assert tools == (FRONTEND_TOOLS if frontend else ROLE_TOOLS[role]), (role, frontend, tools)
 
 
-def tool(call_id, name, **args):
+def tool(call_id, name, /, **args):
     return {"tool_calls": [{"index": 0, "id": call_id, "type": "function",
                              "function": {"name": name, "arguments": json.dumps(args)}}]}
 
@@ -613,6 +613,87 @@ def roles(binary, engine):
     print("PASS direct Alfred chat and delegation to six specialists: models, tools, denials, root ownership and delivery")
 
 
+def workspace_tools(binary, engine):
+    def reply(request, pid):
+        messages, users, tools = split_messages(request)
+        assert pid == pi.proc.pid and tools == FRONTEND_TOOLS, (pid, tools)
+        if messages[-1]["role"] != "tool":
+            name, args = json.loads(users[-1])
+            return tool(f"workspace_call_{len(users)}", name, **args)
+        return "workspace check complete"
+
+    with launch(binary, reply, [FRONTEND, HERE / "probe.ts"], engine) as pi:
+        def call(tool_name, error=None, **args):
+            start = pi.prompt(json.dumps([tool_name, args]))
+            event = pi.wait(tool_name, lambda e: e.get("type") == "tool_execution_end" and e.get("toolName") == tool_name, start)
+            pi.settled(start)
+            assert event["isError"] == (error is not None), event
+            if error is not None:
+                assert error in text(event["result"]), event
+            else:
+                return json.loads(text(event["result"]))
+
+        call("e2e_echo", error="Tool e2e_echo not found", value="not allowed")
+        for directory in ("a", "a/sub", "b", "Token.txt", "large"):
+            (pi.cwd / directory).mkdir()
+        for relative in ("root.txt", "a/Token.txt", "b/Token.txt", "a/token.txt", "a/Unique.txt", "b/文件.txt"):
+            (pi.cwd / relative).touch()
+        os.mkfifo(pi.cwd / "pipe")
+        outside = pi.cwd.parent / "outside"
+        outside.mkdir()
+        (outside / "Outside.txt").touch()
+        (pi.cwd / "out-dir").symlink_to(outside, target_is_directory=True)
+        (pi.cwd / "out-file.txt").symlink_to(outside / "Outside.txt")
+        (pi.cwd / "in-dir").symlink_to(pi.cwd / "a", target_is_directory=True)
+        (pi.cwd / "a/nested-link").symlink_to(outside, target_is_directory=True)
+
+        listing = call("ls")
+        assert set(listing) == {"file", "dir", "link", "other", "truncated"} and listing["truncated"] is False, listing
+        assert listing["file"] == ["root.txt"] and set(listing["dir"]) == {"a", "b", "large", "Token.txt"}, listing
+        assert set(listing["link"]) == {"in-dir", "out-dir", "out-file.txt"} and listing["other"] == ["pipe"], listing
+        listing = call("ls", path="./a/")
+        assert set(listing) == {"file", "dir", "link", "truncated"} and listing["truncated"] is False, listing
+        assert set(listing["file"]) == {"a/Token.txt", "a/token.txt", "a/Unique.txt"}, listing
+        assert listing["dir"] == ["a/sub"] and listing["link"] == ["a/nested-link"], listing
+        assert call("ls", path="a/sub") == {"file": [], "dir": [], "truncated": False}
+        assert call("find_exact", name="Token.txt") == {"paths": ["a/Token.txt", "b/Token.txt"], "truncated": False, "limits": []}
+        assert call("find_exact", name="token.txt")["paths"] == ["a/token.txt"]
+        assert call("find_exact", name="Unique.txt")["paths"] == ["a/Unique.txt"]
+        assert call("find_exact", name="文件.txt")["paths"] == ["b/文件.txt"]
+        for name in ("TOKEN.txt", "Outside.txt", "out-file.txt", "large"):
+            call("find_exact", error="no file with exact basename", name=name)
+        for name in ("a/Token.txt", "..", "../Outside.txt", "*.txt", "[T]oken.txt", r"a\Token.txt"):
+            call("find_exact", error="basename", name=name)
+        for path in ("../outside", "a/../../outside", str(outside), r"a\..\out-dir"):
+            call("ls", error="workspace-relative", path=path)
+        for path in ("out-dir", "out-dir/missing", "a/nested-link", "in-dir", "out-file.txt"):
+            call("ls", error="symlinks are not followed", path=path)
+        for i in range(101):
+            directory = pi.cwd / "large" / str(i)
+            directory.mkdir()
+            (directory / "Many.txt").touch()
+        (pi.cwd / "large/extra.txt").touch()
+        listing = call("ls", path="large")
+        assert len(listing["file"]) + len(listing["dir"]) == 100 and listing["truncated"], listing
+        assert listing["limits"] == ["output limit"], listing
+        matches = call("find_exact", name="Many.txt")
+        assert len(matches["paths"]) == 100 and matches["truncated"] and matches["limits"] == ["output limit"], matches
+        byte_limit = pi.cwd / "byte-limit"
+        byte_limit.mkdir()
+        for i in range(80):
+            (byte_limit / ("x" * 240 + str(i))).touch()
+        listing = call("ls", path="byte-limit")
+        assert 0 < len(listing["file"]) < 80 and listing["dir"] == [] and listing["truncated"], listing
+        assert listing["limits"] == ["output limit"], listing
+        assert sum(len(json.dumps(path).encode()) + 1 for path in listing["file"]) <= 16 * 1024, listing
+        deep = pi.cwd.joinpath(*(["depth"] * 65))
+        deep.mkdir(parents=True)
+        (deep / "TooDeep.txt").touch()
+        call("find_exact", error="partial search (depth limit)", name="TooDeep.txt")
+        assert not list(Path(pi.env["XDG_STATE_HOME"]).glob("dokana/*")), "workspace tools started the engine"
+    print("PASS real frontend workspace tools: whitelist, exact results, no matches, confinement and truncation")
+
+
 def result_frames(binary, engine):
     expected = "Final report: check A passed.\nCheck B passed."
     rejected = "E2E provider rejected the worker prompt"
@@ -945,7 +1026,7 @@ def branch(binary, engine):
         latest = users[-1].split()
         if latest[0] == "e2e-branch-tool" and messages[-1]["role"] != "tool":
             name, args = latest[1], json.loads(" ".join(latest[2:]))
-            assert tools == {"delegate", "task_status", "cancel"}, tools
+            assert tools == FRONTEND_TOOLS, tools
             return tool("e2e_branch_check", name, **args)
         return frontend_reply(messages, users, tools)
 
@@ -1306,7 +1387,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     scenarios = {"roles": roles, "concurrent": concurrent, "hot-wait": hot_wait, "two-child-wait": two_child_wait, "branch": branch,
                  "history": history,
-                 "result-frames": result_frames,
+                 "workspace-tools": workspace_tools, "result-frames": result_frames,
                  "cancel": cancel, "recovery": recovery}
     parser.add_argument("scenario", choices=["smoke", *scenarios, "all"])
     parser.add_argument("--pi", default=os.environ.get("PI_CLI", "pi"))
