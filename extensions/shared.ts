@@ -4,19 +4,18 @@ import { createInterface } from "node:readline";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-export const ALFRED_TARGET = ["alfred"] as const;
 export const READ_ONLY_ROLES = ["explorer", "oracle"] as const;
 export const WRITE_ROLES = ["low-worker", "medium-worker", "deep-worker", "frontend-worker"] as const;
 export const SPECIALIST_ROLES = [...READ_ONLY_ROLES, ...WRITE_ROLES] as const;
-const WORKER_ROLES = [...ALFRED_TARGET, ...SPECIALIST_ROLES] as const;
-type WorkerRole = typeof WORKER_ROLES[number];
-export type Role = "jester" | WorkerRole;
+const WORKER_ROLES = ["alfred", ...SPECIALIST_ROLES] as const;
+export type Role = typeof WORKER_ROLES[number];
+type SpecialistRole = typeof SPECIALIST_ROLES[number];
 
 export function workerRole(value: unknown) {
   return WORKER_ROLES.find((role) => role === value);
 }
 
-export function delegateTool(roles: readonly WorkerRole[]) {
+export function delegateTool(roles: readonly SpecialistRole[]) {
   return {
     name: "delegate", label: "Delegate",
     parameters: Type.Object({ role: Type.Union(roles.map((role) => Type.Literal(role))),
@@ -25,7 +24,7 @@ export function delegateTool(roles: readonly WorkerRole[]) {
     }, { additionalProperties: false }),
   };
 }
-export async function delegation(ctx: ExtensionContext, roles: readonly WorkerRole[],
+export async function delegation(ctx: ExtensionContext, roles: readonly SpecialistRole[],
   input: { role: unknown; prompt: unknown; task_id?: unknown }) {
   const identity = roles.find((role) => role === input.role);
   if (!identity) throw new Error(`Dokana: delegate role must be one of ${roles.join(", ")}`);
@@ -87,7 +86,7 @@ export function syncHistory(ctx: ExtensionContext) {
 }
 
 export function lockRole(pi: ExtensionAPI, tools: string[], role: Role | undefined,
-  start?: (ctx: ExtensionContext) => Promise<void>) {
+  frontendStart?: (ctx: ExtensionContext) => Promise<void>) {
   let prompt: string | undefined;
   const lock = () => pi.setActiveTools(prompt === undefined ? [] : tools);
   pi.on("session_start", async (_event, ctx) => {
@@ -96,7 +95,7 @@ export function lockRole(pi: ExtensionAPI, tools: string[], role: Role | undefin
       lock();
       if (!role) throw new Error("Dokana: invalid or missing DOKANA_IDENTITY");
       const system = text(readFileSync(new URL(`../prompts/${role}.md`, import.meta.url), "utf8"), `${role} prompt`);
-      await start?.(ctx);
+      await frontendStart?.(ctx);
       prompt = system;
       lock();
     } catch (error) {
@@ -126,7 +125,7 @@ export function lockRole(pi: ExtensionAPI, tools: string[], role: Role | undefin
       return { block: true, reason: "Tool is not permitted in this Dokana role" };
     }
   });
-  if (role !== "jester" && !tools.includes("bash")) {
+  if (!frontendStart && !tools.includes("bash")) {
     pi.on("user_bash", () => ({ result: {
       output: "Bash is not permitted in this Dokana role", exitCode: 1, cancelled: false, truncated: false,
     } }));

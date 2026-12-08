@@ -26,10 +26,11 @@ PROVIDER, MODEL = "e2e-local", "scripted"
 READ_ONLY = ("explorer", "oracle")
 WRITABLE = ("low-worker", "medium-worker", "deep-worker", "frontend-worker")
 SPECIALISTS = (*READ_ONLY, *WRITABLE)
-THINKING = {"jester": "high", "alfred": "medium", **dict.fromkeys(READ_ONLY, "low"),
+THINKING = {"alfred": "medium", **dict.fromkeys(READ_ONLY, "low"),
             **dict.fromkeys(WRITABLE, "high")}
 READ_TOOLS = {"read", "grep", "find", "ls"}
-ROLE_TOOLS = {"jester": {"delegate", "task_status", "cancel"}, "alfred": {"delegate", "wait"},
+FRONTEND_TOOLS = {"delegate", "task_status", "cancel"}
+ROLE_TOOLS = {"alfred": {"delegate", "wait"},
               **dict.fromkeys(READ_ONLY, READ_TOOLS), **dict.fromkeys(WRITABLE, READ_TOOLS | {"bash", "edit", "write"})}
 TIMEOUT = 20
 FRONTEND = REPO / "extensions/frontend.ts"
@@ -129,12 +130,12 @@ def spec(identity):
     return {"identity": identity, "model": f"{PROVIDER}/{role_model(identity)}", "thinking": THINKING[identity]}
 
 
-def check_role(request, role):
+def check_role(request, role, *, frontend):
     assert role in THINKING, f"unexpected DOKANA_IDENTITY: {role!r}"
     assert request["model"] == role_model(role), (role, request["model"])
     assert request.get("reasoning_effort") == THINKING[role], (role, request.get("reasoning_effort"))
     tools = {t["function"]["name"] for t in request.get("tools", [])}
-    assert tools == ROLE_TOOLS[role], (role, tools)
+    assert tools == (FRONTEND_TOOLS if frontend else ROLE_TOOLS[role]), (role, frontend, tools)
 
 
 def tool(call_id, name, **args):
@@ -271,8 +272,8 @@ class Pi:
     def leaf(self):
         return self.rpc("get_entries")["leafId"]
 
-    def submit(self, job, task_id=None, *, error=None):
-        start = self.prompt(f"e2e-submit {job}" + (f" {task_id}" if task_id else ""))
+    def submit(self, job, task_id=None, *, role="explorer", error=None):
+        start = self.prompt(f"e2e-submit {role} {job}" + (f" {task_id}" if task_id else ""))
         event = self.wait(f"delegate receipt for {job}", lambda e: e.get("type") == "tool_execution_end"
                           and e.get("toolName") == "delegate", start)
         self.settled(start)
@@ -307,9 +308,9 @@ def launch(binary, reply, extensions, engine=None):
     def checked_reply(request, port):
         pid = model_pid(port)
         if engine:
-            role = "jester" if pid == child.proc.pid else process_env(pid).get("DOKANA_IDENTITY")
-            assert role != "jester" or pid == child.proc.pid, pid
-            check_role(request, role)
+            frontend = pid == child.proc.pid
+            role = "alfred" if frontend else process_env(pid).get("DOKANA_IDENTITY")
+            check_role(request, role, frontend=frontend)
         else:
             assert request["model"] == MODEL, request["model"]
         return reply(request, pid)
@@ -345,7 +346,7 @@ def launch(binary, reply, extensions, engine=None):
             assert state["model"]["baseUrl"] == url, state
             if engine:
                 assert (state["model"]["provider"], state["model"]["id"], state["thinkingLevel"]) == (
-                    PROVIDER, role_model("jester"), THINKING["jester"]), (state, child.diagnostics())
+                    PROVIDER, role_model("alfred"), THINKING["alfred"]), (state, child.diagnostics())
             assert Path(state["sessionFile"]).is_relative_to(root), state
             child.session_id = state["sessionId"]
             yield child
@@ -431,8 +432,16 @@ def observe(pi, worker=None):
             yield rpc, daemon_pid
 
 
+def submit_alfred(rpc, job, task_id=None, *, anchors=()):
+    # Only legacy worker tests seed Alfred over RPC. The frontend tool must reject this role.
+    anchor = f"rpc-{job}"
+    reply = rpc("delegate", request_id=anchor, spec=spec("alfred"), prompt=job, anchor=anchor,
+                anchors=[*anchors, anchor], **({"task_id": task_id} if task_id else {}))
+    return reply["task_id"], anchor
+
+
 class Gate:
-    def __init__(self, job, role="alfred"):
+    def __init__(self, job, role="explorer"):
         self.job = job
         self.role = role
         self.marker = f"e2e-result-{job}"
@@ -466,8 +475,8 @@ def frontend_reply(messages, users, tools):
         return "e2e frontend tool finished"
     if latest.startswith("e2e-submit "):
         assert "delegate" in tools, tools
-        _, job, *prior = latest.split()
-        return tool(f"e2e_{job}", "delegate", role="alfred", prompt=job,
+        _, role, job, *prior = latest.split()
+        return tool(f"e2e_{job}", "delegate", role=role, prompt=job,
                     **({"task_id": prior[0]} if prior else {}))
     if latest.startswith("e2e-control "):
         return f"answered {latest}"
@@ -524,60 +533,33 @@ def saved_tool_result(pi, call_id):
 
 
 def roles(binary, engine):
-    parent, final = "e2e-roles-parent", "e2e-result-roles"
     prompts = {f"e2e-assignment-{role}": role for role in SPECIALISTS}
     authorization_error = "method not authorized for this connection or generation"
-    receipts = {}
+    tasks = {}
+    denied = {
+        "self": ("delegate", {"role": "alfred", "prompt": "forbidden recursion"}),
+        "removed": ("delegate", {"role": "jester", "prompt": "removed role"}),
+        "missing-role": ("delegate", {"prompt": "forbidden role-less assignment"}),
+        "wait": ("wait", {}),
+        "bash": ("bash", {"command": "exit 0"}),
+    }
 
     def check_result(last, call_id, *, denied=False):
         assert last.get("tool_call_id") == call_id, last
         msg = until(f"saved Pi tool result {call_id}", lambda: saved_tool_result(pi, call_id), pi.diagnostics)
         assert msg["isError"] is denied, msg
 
-    def delegate(role):
-        return tool(f"delegate_{role}", "delegate", role=role, prompt=f"e2e-assignment-{role}")
-
     def reply(request, pid):
         messages, users, tools = split_messages(request)
         last = messages[-1]
         call_id = last.get("tool_call_id")
         if pid == pi.proc.pid:
-            if last["role"] == "user" and users[-1] == "e2e-direct-specialist":
-                return tool("direct_specialist", "delegate", role="explorer", prompt="forbidden direct assignment")
-            if last["role"] == "user" and users[-1] == "e2e-missing-role":
-                return tool("missing_role", "delegate", prompt="forbidden role-less assignment")
+            assert any(m["role"] == "system" and "# Alfred" in text(m) for m in messages), messages
+            if last["role"] == "user" and users[-1].startswith("e2e-deny "):
+                case = users[-1].split()[1]
+                name, args = denied[case]
+                return tool(f"denied_{case}", name, **args)
             return frontend_reply(messages, users, tools)
-
-        if users[0] == parent:
-            assert request["model"] == role_model("alfred"), request["model"]
-            if call_id is None:
-                assert users == [parent], users
-                return tool("alfred_recurse", "delegate", role="alfred", prompt="forbidden recursion")
-            if call_id == "alfred_recurse":
-                check_result(last, call_id, denied=True)
-                with observe(pi, worker=pid) as (rpc, _):
-                    rpc("poll", error=authorization_error)
-                return delegate(SPECIALISTS[0])
-            action, role = call_id.split("_", 1)
-            check_result(last, call_id)
-            body = json.loads(text(last))
-            marker = f"e2e-specialist-result-{role}"
-            if action == "delegate":
-                receipts[role] = body
-
-                def ready():
-                    with journal(pi) as db:
-                        status, payload = db.execute("SELECT status,result FROM tasks WHERE id=?", (body["task_id"],)).fetchone()
-                    assert status in ("queued", "running", "completed"), (role, status, payload)
-                    return True if status == "completed" else None
-
-                until(f"{role} completed before Alfred waits", ready, pi.diagnostics)
-                return tool(f"wait_{role}", "wait", request_id=body["request_id"])
-            assert action == "wait", call_id
-            assert (body["task_id"], body["status"], body["result"]) == (
-                receipts[role]["task_id"], "completed", marker), body
-            next_index = SPECIALISTS.index(role) + 1
-            return delegate(SPECIALISTS[next_index]) if next_index < len(SPECIALISTS) else final
 
         role = prompts[users[0]]
         assert request["model"] == role_model(role), (role, request["model"])
@@ -598,30 +580,37 @@ def roles(binary, engine):
             if call_id is None:
                 return tool("low_write", "write", path=str(written_file), content="e2e-writable-fixture\n")
             check_result(last, "low_write")
-        return f"e2e-specialist-result-{role}"
+        return f"e2e-result-{role}"
 
     with launch(binary, reply, [FRONTEND], engine) as pi:
         read_file, denied_file, written_file = (pi.cwd / name for name in ("read.txt", "denied.txt", "written.txt"))
         read_file.write_text("e2e-readable-fixture\n")
-        for case in ("direct-specialist", "missing-role"):
-            start = pi.prompt(f"e2e-{case}")
-            event = pi.wait(case, lambda e: e.get("type") == "tool_execution_end" and e.get("toolName") == "delegate",
+        start = pi.prompt("e2e-control chat")
+        pi.assistant("answered e2e-control chat", start)
+        pi.settled(start)
+        assert not list(Path(pi.env["XDG_STATE_HOME"]).glob("dokana/*")), "chat started the engine"
+        for case, (name, _) in denied.items():
+            start = pi.prompt(f"e2e-deny {case}")
+            event = pi.wait(case, lambda e: e.get("type") == "tool_execution_end" and e.get("toolName") == name,
                             start)
             assert event["isError"], event
             pi.settled(start)
         with observe(pi) as (rpc, _):
             rpc("wait", error=authorization_error)
-            parent_id = pi.submit(parent)
-            pi.delivery(final, parent_id)
+            for job, role in prompts.items():
+                start = len(pi.events)
+                tasks[role] = pi.submit(job, role=role)
+                event = pi.delivery(f"e2e-result-{role}", tasks[role], start)
+                pi.assistant("e2e foreground consumed result", start)
+                pi.settled(pi.events.index(event))
             until("role results ACKed", lambda: True if rpc("poll") == {"empty": True} else None, pi.diagnostics)
         assert not denied_file.exists(), denied_file
         assert written_file.read_text() == "e2e-writable-fixture\n"
         with journal(pi) as db:
             actual = {(id_, json.loads(raw)["identity"], owner, status) for id_, raw, owner, status in
                       db.execute("SELECT id,spec,owner_worker_id,status FROM tasks")}
-        assert actual == {(parent_id, "alfred", None, "completed"),
-                          *((receipts[role]["task_id"], role, parent_id, "completed") for role in SPECIALISTS)}, actual
-    print("PASS Jester → Alfred → six specialists: role models, tool permissions, delegation denials and task ownership")
+        assert actual == {(task, role, None, "completed") for role, task in tasks.items()}, actual
+    print("PASS direct Alfred chat and delegation to six specialists: models, tools, denials, root ownership and delivery")
 
 
 def result_frames(binary, engine):
@@ -640,7 +629,7 @@ def result_frames(binary, engine):
             job = users[0]
             assert job not in worker_pids, f"unexpected extra model request for {job}"
             worker_pids[job] = pid
-            assert pid != pi.proc.pid and request["model"] == role_model("alfred")
+            assert pid != pi.proc.pid and request["model"] == role_model("explorer")
             return replies[job]
         if users[-1].startswith("Task ") and messages[-1]["role"] == "user":
             return "e2e foreground saw terminal delivery"
@@ -750,12 +739,20 @@ def hot_wait(binary, engine):
         if users[0] != parent:
             return frontend_reply(messages, users, tools)
         assert request["model"] == role_model("alfred"), request["model"]
+        last = messages[-1]
+        if not parent_pids:
+            if last["role"] == "user":
+                with observe(pi, worker=pid) as (rpc, _):
+                    rpc("poll", error="method not authorized for this connection or generation")
+                return tool("alfred_recurse", "delegate", role="alfred", prompt="forbidden recursion")
+            assert last.get("tool_call_id") == "alfred_recurse", last
+            denied = until("saved Alfred recursion denial", lambda: saved_tool_result(pi, "alfred_recurse"), pi.diagnostics)
+            assert denied["isError"], denied
         parent_pids.append(pid)
         if len(parent_pids) == 1:
             assert users == [parent] and "delegate" in tools, request
             return tool("e2e_child", "delegate", role=child.role, prompt=child.job)
         assert pid == parent_pids[0], f"parent did not stay hot: {parent_pids}"
-        last = messages[-1]
         if len(parent_pids) == 2:
             assert users == [parent] and "wait" in tools, request
             assert last.get("tool_call_id") == "e2e_child", last
@@ -784,7 +781,8 @@ def hot_wait(binary, engine):
 
     with launch(binary, reply, [FRONTEND], engine) as pi:
         try:
-            parent_id = pi.submit(parent)
+            with observe(pi) as (rpc, _):
+                parent_id, _ = submit_alfred(rpc, parent)
             child_pid = child.started(pi)
             until("worker wait returned waiting + terminate", lambda: pending_wait(pi), pi.diagnostics)
             assert len(parent_pids) == 2 and parent_pids[0] not in (child_pid, pi.proc.pid), parent_pids
@@ -863,7 +861,8 @@ def two_child_wait(binary, engine):
 
     with launch(binary, reply, [FRONTEND], engine) as pi:
         try:
-            parent_id = pi.submit(parent)
+            with observe(pi) as (rpc, _):
+                parent_id, _ = submit_alfred(rpc, parent)
             a_pid, b_pid = a.started(pi), b.started(pi)
             pi.wait("both independent delegate receipts", lambda _: b in receipts)
             a_id, b_id = (receipts[child]["task_id"] for child in (a, b))
@@ -894,7 +893,6 @@ def two_child_wait(binary, engine):
                     assert received == {a: a_row[0]} and len(parent_pids) == 4 and not wake, (received, wake, parent_pids)
                     assert events() == [a_done], events()
 
-                    start = len(pi.events)
                     b.release.set()
                     completed(pi, rpc, b_id, b.marker)
                     pi.wait("new model prompt for B on the original parent", lambda _: bool(wake))
@@ -904,7 +902,9 @@ def two_child_wait(binary, engine):
                     completed(pi, rpc, parent_id, result)
                     assert events() == [a_done, (*b_row[:-1], 1)], events()
                     assert received == {a: a_row[0], b: b_row[0]}, received
-                    pi.delivery(result, parent_id, start)
+                    parent_event = rpc("poll")["event"]
+                    assert (parent_event["task_id"], parent_event["result"]) == (parent_id, result), parent_event
+                    rpc("ack", event_id=parent_event["event_id"])
                     until("all events acked", lambda: True if rpc("poll") == {"empty": True} else None,
                           pi.diagnostics)
                     no_worker_processes(pi)
@@ -923,9 +923,16 @@ def branch(binary, engine):
     owner = Gate("e2e-job-branch-owner")
     sibling = Gate("e2e-job-branch-sibling")
     busy_started, busy_release = Event(), Event()
+    follow_up, follow_result = "e2e-branch-follow-up", "e2e-result-branch-follow-up"
+    continued_pids = []
 
     def reply(request, pid):
         messages, users, tools = split_messages(request)
+        if users[-1] == follow_up and pid != pi.proc.pid:
+            assert users == [owner.job, follow_up], users
+            assert any(m["role"] == "assistant" and text(m) == owner.marker for m in messages), messages
+            continued_pids.append(pid)
+            return follow_result
         if users[-1] == "e2e-branch-busy":
             busy_started.set()
             assert busy_release.wait(TIMEOUT), "foreground busy turn was not released"
@@ -934,7 +941,7 @@ def branch(binary, engine):
             if users[0] == gate.job:
                 return gate.reply(request, pid)
             if gate.marker in users[-1]:
-                assert f"e2e-submit {gate.job}" in users, ("result escaped its branch", users)
+                assert f"e2e-submit {gate.role} {gate.job}" in users, ("result escaped its branch", users)
         latest = users[-1].split()
         if latest[0] == "e2e-branch-tool" and messages[-1]["role"] != "tool":
             name, args = latest[1], json.loads(" ".join(latest[2:]))
@@ -1017,10 +1024,21 @@ def branch(binary, engine):
                 pi.navigate(sibling_leaf)
                 messages = [text(m) for m in pi.rpc("get_messages")["messages"]]
                 assert all(owner.marker not in m for m in messages), messages
+                pi.submit(follow_up, owner_id, error="task is not on this branch")
+                pi.navigate(owner_leaf)
+                prior = node_path(pi, owner_id).read_bytes()
+                continued = pi.submit(follow_up, owner_id)
+                delivery = pi.delivery(follow_result, continued)
+                pi.settled(pi.events.index(delivery))
+                assert continued != owner_id and len(continued_pids) == 1 and continued_pids[0] != owner.pid
+                with journal(pi) as db:
+                    assert db.execute("SELECT session_key,resumed_from,owner_worker_id FROM tasks WHERE id=?",
+                                      (continued,)).fetchone() == (owner_id, owner_id, None)
+                assert node_path(pi, owner_id).read_bytes().startswith(prior) and not node_path(pi, continued).exists()
         finally:
             owner.release.set()
             sibling.release.set()
-    print("PASS same-session branches: sibling got its own result; owner result withheld, delivered and acknowledged on return")
+    print("PASS same-session branches: scoped delivery/status/cancel; direct specialist continuation only on owner branch")
 
 
 def history(binary, engine):
@@ -1088,26 +1106,26 @@ def history(binary, engine):
             child_receipts[round_]["task_id"], "completed", child_results[round_]), event
         return parent_results[round_]
 
-    with launch(binary, reply, [FRONTEND, HERE / "probe.ts"], engine) as pi, observe(pi) as (rpc, _):
+    with launch(binary, reply, [FRONTEND], engine) as pi, observe(pi) as (rpc, _):
         def delivery(round_, task):
-            event = pi.delivery(parent_results[round_], task)
-            pi.settled(pi.events.index(event))
-            return event["message"]["details"]["anchor"]
+            completed(pi, rpc, task, parent_results[round_])
+            event = rpc("poll")["event"]
+            assert event["task_id"] == task, event
+            rpc("ack", event_id=event["event_id"])
+            return event["anchor"]
 
         def branch_args(*anchors):
-            return {"anchor": pi.leaf(), "anchors": list(anchors)}
+            return {"anchor": "rpc-history-denied", "anchors": list(anchors)}
 
-        first = pi.submit(parents[0])
-        anchor1 = delivery(0, first)
-        first_leaf = pi.leaf()
+        first, anchor1 = submit_alfred(rpc, parents[0])
+        assert delivery(0, first) == anchor1
         child1 = child_receipts[0]["task_id"]
         first_transcripts = {key: node_path(pi, key).read_bytes() for key in (first, child1)}
         try:
-            second = pi.submit(parents[1], first)
+            second, anchor2 = submit_alfred(rpc, parents[1], first, anchors=(anchor1,))
             pi.wait("second Alfred round loaded its previous transcript", lambda _: second_started.is_set())
             with journal(pi) as db:
-                anchor2, status = db.execute("SELECT anchor,status FROM tasks WHERE id=?", (second,)).fetchone()
-            assert status == "running", status
+                assert db.execute("SELECT anchor,status FROM tasks WHERE id=?", (second,)).fetchone() == (anchor2, "running")
             reject(rpc, "busy", "alfred", second, "source task is not completed: running",
                    **branch_args(anchor1, anchor2))
             reject(rpc, "busy-predecessor", "alfred", first, "source task is not the session head",
@@ -1115,7 +1133,6 @@ def history(binary, engine):
         finally:
             second_release.set()
         assert delivery(1, second) == anchor2 and anchor1 != anchor2
-        second_leaf = pi.leaf()
         child2 = child_receipts[1]["task_id"]
         assert len({first, second, child1, child2}) == 4
         assert len({*parent_pids.values(), *child_pids.values()}) == 4, (parent_pids, child_pids)
@@ -1136,20 +1153,15 @@ def history(binary, engine):
 
         reject(rpc, "stale-head", "alfred", first, "source task is not the session head",
                **branch_args(anchor1, anchor2))
-        # This sibling has the first anchor, but not the continuation's new anchor.
-        pi.navigate(first_leaf)
-        pi.submit("e2e-history-sibling", second, error="task is not on this branch")
+        # A sibling would have the first anchor but not the continuation's new anchor.
         reject(rpc, "branch", "alfred", second, "source task is not visible on this branch", **branch_args(anchor1))
-        pi.navigate(second_leaf)
 
-        failed = pi.submit(outsider)
+        failed, failed_anchor = submit_alfred(rpc, outsider)
         # Unlike the busy case, no task is active in this failed session.
-        event = pi.wait("failed Alfred result", lambda e: e.get("type") == "message_end" and
-                        e["message"].get("customType") == "dokana:result" and
-                        e["message"].get("details", {}).get("task_id") == failed)
-        assert event["message"]["details"]["status"] == "needs_review", event
-        pi.settled(pi.events.index(event))
-        failed_anchor = event["message"]["details"]["anchor"]
+        def failed_event():
+            return rpc("poll").get("event")
+        event = until("failed Alfred result", failed_event, pi.diagnostics)
+        assert (event["task_id"], event["status"], event["anchor"]) == (failed, "needs_review", failed_anchor), event
         assert node_path(pi, failed).is_file(), failed
         reject(rpc, "not-completed", "alfred", failed, "source task is not completed: needs_review",
                **branch_args(anchor1, anchor2, failed_anchor))
@@ -1163,7 +1175,7 @@ def history(binary, engine):
             assert {row[0] for row in db.execute("SELECT id FROM tasks")} == {first, second, child1, child2, failed}
         assert {p.stem for p in node_path(pi, first).parent.glob("*.jsonl")} == {child1, failed}
         no_worker_processes(pi)
-    print("PASS two-level history: real Pi requests and node JSONL continued at both levels; "
+    print("PASS RPC-seeded Alfred worker history: real Pi requests and node JSONL continued at both levels; "
           "identity, parent, busy, branch, incomplete, and missing-file rejections")
 
 
@@ -1208,7 +1220,7 @@ def interrupted_worker(binary, engine, name):
         if users[0] == blocked.job:
             return blocked.reply(request, pid)  # Any second invocation, even after restart, is an error.
         if users[0] == fresh:
-            assert pid != pi.proc.pid and request["model"] == role_model("alfred")
+            assert pid != pi.proc.pid and request["model"] == role_model(blocked.role)
             return "e2e-result-after-restart"
         latest = users[-1]
         if latest.startswith("e2e-cancel ") and messages[-1]["role"] != "tool":

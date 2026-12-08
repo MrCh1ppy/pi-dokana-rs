@@ -22,6 +22,7 @@ export default function (pi: ExtensionAPI) {
     return;
   }
 
+  // Existing engine-launched Alfred tasks still coordinate through wait.
   const peer: Extract<Peer, { kind: "worker" }> = {
     kind: "worker",
     socket: text(process.env.DOKANA_SOCKET, "DOKANA_SOCKET"), token: text(process.env.DOKANA_TOKEN, "DOKANA_TOKEN"),

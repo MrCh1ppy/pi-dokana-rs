@@ -13,34 +13,29 @@ cargo test
 
 Rust 测试涵盖幂等委派、工作进程等待与恢复之间的竞态、单事件认领、连接权限与任务归属、取消时隔离旧代次、会话续接、仍有未结子任务时提前完成，以及重启恢复。Pi 端到端测试位于 `tests/e2e/`。
 
-## 八个角色与三层路由
+## 七个角色与直接交互
 
-委派方向固定为 **Jester → Alfred → 六个专员**。Jester 负责用户对话和需求澄清，并把已获授权的工作交给 Alfred；Alfred 拆分任务、选择专员并汇总结果。Jester 不能跳过 Alfred 直接委派给专员，专员是叶节点，不能再次委派。
+用户直接与 **Alfred** 对话。Alfred 澄清需求，能直接回答时不委派；需要执行已获授权的工作时，直接委派给六个专员中的合适角色，并汇总结果。专员是叶节点，不能再次委派，Alfred 也不能委派给自己。
 
 | 层级 | 角色 ID | 职责 | 可用工具 |
 | --- | --- | --- | --- |
-| 1 · 前台 | `jester` | 用户对话、需求澄清、跟踪和汇报任务 | `delegate`（仅 `alfred`）、`task_status`、`cancel` |
-| 2 · 协调 | `alfred` | 工程协调、技术决策、整合专员结果 | `delegate`（仅下列六个专员）、`wait` |
-| 3 · 专员 | `explorer` | 查找已有证据、文件和符号 | `read`、`grep`、`find`、`ls` |
-| 3 · 专员 | `oracle` | 分析复杂问题、根因、架构与取舍 | `read`、`grep`、`find`、`ls` |
-| 3 · 专员 | `low-worker` | 简单、低风险的局部实现或检查 | 四个只读工具，加 `bash`、`edit`、`write` |
-| 3 · 专员 | `medium-worker` | 需要较多局部推理的实现或诊断 | 四个只读工具，加 `bash`、`edit`、`write` |
-| 3 · 专员 | `deep-worker` | 复杂实现和诊断，如跨模块、并发或持久化问题 | 四个只读工具，加 `bash`、`edit`、`write` |
-| 3 · 专员 | `frontend-worker` | 视觉、交互、响应式设计及前端实现 | 四个只读工具，加 `bash`、`edit`、`write` |
+| 前台 | `alfred` | 用户对话、需求澄清、工程协调及整合结果 | `delegate`（仅下列六个专员）、`task_status`、`cancel` |
+| 专员 | `explorer` | 查找已有证据、文件和符号 | `read`、`grep`、`find`、`ls` |
+| 专员 | `oracle` | 分析复杂问题、根因、架构与取舍 | `read`、`grep`、`find`、`ls` |
+| 专员 | `low-worker` | 简单、低风险的局部实现或检查 | 四个只读工具，加 `bash`、`edit`、`write` |
+| 专员 | `medium-worker` | 需要较多局部推理的实现或诊断 | 四个只读工具，加 `bash`、`edit`、`write` |
+| 专员 | `deep-worker` | 复杂实现和诊断，如跨模块、并发或持久化问题 | 四个只读工具，加 `bash`、`edit`、`write` |
+| 专员 | `frontend-worker` | 视觉、交互、响应式设计及前端实现 | 四个只读工具，加 `bash`、`edit`、`write` |
 
-表中列的是模型可调用的工具，不是底层 RPC 方法。扩展校验委派目标，并按角色注册或启用工具；引擎只执行通用的连接类型、任务归属与代次检查，不校验业务角色路由。按下文方式启动时，Pi 使用 `--no-approve`，不逐次弹出工具审批；委派给 `deep-worker` 也无需单独审批。这不扩大用户授权：只读任务不得修改状态，允许使用 `bash` 也不意味着可以超出任务范围。这些限制不是操作系统沙箱。
+表中列的是模型可调用的工具，不是底层 RPC 方法。前台 Alfred 不直接读取、执行命令或修改工作区；Pi 的手动 `!` 命令仍由用户控制，不是 Alfred 的工具。扩展校验委派目标，并按角色注册或启用工具；引擎只执行通用的连接类型、任务归属与代次检查，不校验业务角色路由。按下文方式启动时，Pi 使用 `--no-approve`，不逐次弹出工具审批；委派给 `deep-worker` 也无需单独审批。这不扩大用户授权：只读任务不得修改状态，允许使用 `bash` 也不意味着可以超出任务范围。这些限制不是操作系统沙箱。
 
 每个角色的系统提示词存放在 [`prompts/`](prompts/) 的 `<角色 ID>.md` 中。扩展在会话启动时从自身目录的上一级读取对应文件；部署时请保留 `extensions/` 与 `prompts/` 的相对位置。提示词缺失或为空时，角色会话启动失败。
 
 ## 配置模型与思考档位
 
-在 Pi 中配置好模型与提供商凭据，然后在 `~/.pi/agent/pi-dokana.toml` 中为每个要使用的角色添加 `[agents.<角色 ID>]` 表。每个表必须有两个字符串：`model` 是 Pi 中的完整 `provider/model` ID，`thinking` 必须是 `off`、`minimal`、`low`、`medium`、`high`、`xhigh` 或 `max` 之一，且所选模型必须支持该档位。下例只列出三个角色，将示例 ID 和档位换成实际值，其余角色按上表 ID 添加。不要把凭据写进此文件。
+在 Pi 中配置好模型与提供商凭据，然后在 `~/.pi/agent/pi-dokana.toml` 中为每个要使用的角色添加 `[agents.<角色 ID>]` 表。每个表必须有两个字符串：`model` 是 Pi 中的完整 `provider/model` ID，`thinking` 必须是 `off`、`minimal`、`low`、`medium`、`high`、`xhigh` 或 `max` 之一，且所选模型必须支持该档位。下例只列出两个角色，将示例 ID 和档位换成实际值，其余角色按上表 ID 添加。旧的 `[agents.jester]` 表不再使用，不能替代 `[agents.alfred]`。不要把凭据写进此文件。
 
 ```toml
-[agents.jester]
-model = "provider/conversation-model"
-thinking = "low"
-
 [agents.alfred]
 model = "provider/coordinator-model"
 thinking = "high"
@@ -50,7 +45,7 @@ model = "provider/search-model"
 thinking = "off"
 ```
 
-TS 扩展在 Jester 启动时和每次委派时读取该文件，按完整 ID 查找模型并检查档位支持情况。Jester 的配置、认证或档位有误时，前台报错并关闭会话；目标角色的配置有误时，委派在提交给引擎前报错。Rust 不读取 TOML，只按扩展提交的 `spec` 使用 `--model` 和 `--thinking` 启动 Pi，在发送任务提示词前通过 `get_state` 核对实际模型和档位；启动或核对失败时，任务进入 `needs_review`。不会回退到其他配置文件、默认模型或其他档位，也不会继承前台模型。
+TS 扩展在前台 Alfred 启动时和每次委派时读取该文件，按完整 ID 查找模型并检查档位支持情况。Alfred 的配置、认证或档位有误时，前台报错并关闭会话；目标角色的配置有误时，委派在提交给引擎前报错。Rust 不读取 TOML，只按扩展提交的 `spec` 使用 `--model` 和 `--thinking` 启动 Pi，在发送任务提示词前通过 `get_state` 核对实际模型和档位；启动或核对失败时，任务进入 `needs_review`。不会回退到其他配置文件、默认模型或其他档位，工作进程也不会继承前台模型。
 
 ## 接入 Pi 扩展
 
@@ -63,7 +58,7 @@ DOKANA_ENGINE="$PWD/target/debug/dokana-engine" \
   pi --no-extensions --no-builtin-tools --no-mcp --no-approve -e "$PWD/extensions/frontend.ts"
 ```
 
-离线部署时，请在准备发布文件时安装扩展依赖，并随 `prompts/` 一起分发包含本地 `node_modules` 的 `extensions/`。上述 Pi 命令会启动 Jester 的前台交互会话。委派需要保存 Pi 会话，请勿使用 `--no-session`。扩展会按需运行 `dokana-engine serve --cwd PATH --session SESSION_ID`。这条命令会启动或找到对应作用域内独立运行的守护进程，输出一行 JSON 后退出：
+离线部署时，请在准备发布文件时安装扩展依赖，并随 `prompts/` 一起分发包含本地 `node_modules` 的 `extensions/`。上述 Pi 命令通过 `extensions/frontend.ts` 启动 Alfred 的前台交互会话。委派需要保存 Pi 会话，请勿使用 `--no-session`。扩展会按需运行 `dokana-engine serve --cwd PATH --session SESSION_ID`。这条命令会启动或找到对应作用域内独立运行的守护进程，输出一行 JSON 后退出：
 
 ```json
 {"socket":"/run/user/1000/dokana-….sock","token":"…"}
@@ -77,11 +72,11 @@ DOKANA_ENGINE="$PWD/target/debug/dokana-engine" \
 
 ## 委派与会话续接
 
-两层模型工具都使用 `delegate({role, prompt, task_id?})`：Jester 可续接 Alfred，Alfred 可续接自己会话下的同角色专员。省略 `task_id` 会为独立工作开启新会话；传入旧 `task_id` 则为原会话创建新一轮。旧 ID 必须是同一委派方会话下、同一角色会话的最新一轮，状态为 `completed` 且 Pi 工作进程已成功退出。Jester 还只能续接当前 Pi 分支可见的任务。
+Alfred 使用 `delegate({role, prompt, task_id?})` 委派给专员。委派回执表示任务已提交，不代表已完成；专员结果会作为后台消息送回对应的 Pi 分支，前台不调用 `wait`。省略 `task_id` 会为独立工作开启新会话；传入旧 `task_id` 则为原会话创建新一轮。旧 ID 必须是同一委派方会话下、同一角色会话的最新一轮，状态为 `completed` 且 Pi 工作进程已成功退出。前台只能续接当前 Pi 分支可见的任务；旧的委派式 Alfred 任务不能由前台续接，原任务及历史不迁移。
 
 每轮都有新的 `task_id`、`request_id` 和独立的 Pi 工作进程，旧任务记录不变。续接时新进程载入并追加同一份受管 Pi 历史，文件位于作用域下的 `nodes/<首轮 task_id>.jsonl`。历史缺失或无效时不会用空白历史替代；旧版本中没有受管会话映射的任务记录仍保留，但不能续接。
 
-Alfred 应单独调用 `wait`，不能与其他工具组成同一批调用。它可以传入本轮委派返回的 `request_id`（推荐，这是稳定的重放键）或 `task_id`，而不是续接时传入的旧 ID；也可以两者都不传，以获取或等待最早尚未确认的子任务。结果未就绪时，`wait` 立即返回 `{waiting:true,terminate:true}`，让 Pi 结束当前运行，不阻塞守护进程的 RPC 连接。使用相同的 `request_id` 重试 `wait` 会返回同一个已持久化的终态事件，即使先前的同步响应丢失也是如此。
+引擎仍接受角色无关的 `spec`。若底层 RPC 提交 `identity: "alfred"` 的任务，工作进程仍保留原有的 `delegate` 和 `wait`，但这不是前台交互路径。在该工作模式下，Alfred 应单独调用 `wait`，可传入本轮委派返回的 `request_id`（推荐，这是稳定的重放键）或 `task_id`，而不是续接时传入的旧 ID；也可以两者都不传，以获取或等待最早尚未确认的子任务。结果未就绪时，`wait` 立即返回 `{waiting:true,terminate:true}`，让 Pi 结束当前运行，不阻塞守护进程的 RPC 连接。使用相同的 `request_id` 重试 `wait` 会返回同一个已持久化的终态事件，即使先前的同步响应丢失也是如此。
 
 守护进程通过 `DOKANA_IDENTITY` 将 `spec.identity` 传给工作进程，并通过 `DOKANA_SOCKET`、`DOKANA_TOKEN`、`DOKANA_WORKER_ID` 和 `DOKANA_GENERATION` 提供连接信息与权限凭据。工作进程禁用扩展自动加载和内置工具，显式加载 `extensions/worker-bridge.ts`；部署到其他位置时，请设置 `DOKANA_WORKER_EXTENSION`。
 

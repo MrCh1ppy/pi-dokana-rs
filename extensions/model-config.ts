@@ -55,10 +55,10 @@ export async function resolveModel(ctx: ExtensionContext, identity: Role) {
   return { spec, model };
 }
 
-export async function applyJesterModel(pi: ExtensionAPI, ctx: ExtensionContext) {
-  const { spec, model } = await resolveModel(ctx, "jester");
-  if (!await pi.setModel(model)) throw new Error(`Dokana: no Pi authentication for Jester model ${spec.model}`);
+export async function applyAlfredModel(pi: ExtensionAPI, ctx: ExtensionContext) {
+  const { spec, model } = await resolveModel(ctx, "alfred");
+  if (!await pi.setModel(model)) throw new Error(`Dokana: no Pi authentication for Alfred model ${spec.model}`);
   pi.setThinkingLevel(spec.thinking);
   const actual = pi.getThinkingLevel();
-  if (actual !== spec.thinking) throw new Error(`Dokana: Pi selected thinking=${actual} for Jester; expected ${spec.thinking}`);
+  if (actual !== spec.thinking) throw new Error(`Dokana: Pi selected thinking=${actual} for Alfred; expected ${spec.thinking}`);
 }

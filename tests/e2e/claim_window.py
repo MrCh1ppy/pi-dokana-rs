@@ -168,9 +168,10 @@ def main():
                 db_path = run.journal_path(pi)
             proxy = ClaimWindowProxy(endpoint, db_path)
             try:
-                task = pi.submit(parent)
+                with run.observe(pi) as (rpc, _):
+                    task, _ = run.submit_alfred(rpc, parent)
             except Exception as exc:
-                raise AssertionError(f"frontend failed through relay: {exc}; relay={proxy.failure}; {pi.diagnostics()}") from exc
+                raise AssertionError(f"RPC submit failed through relay: {exc}; relay={proxy.failure}; {pi.diagnostics()}") from exc
             child.started(pi)
             # Wait for the actual durable parent waiting state and agent_settled.
             def parent_waiting():

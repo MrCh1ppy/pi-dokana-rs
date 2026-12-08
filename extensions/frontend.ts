@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { ALFRED_TARGET, cancelTool, delegateTool, delegation, engineClient, lockRole, object, requestId, result,
+import { SPECIALIST_ROLES, cancelTool, delegateTool, delegation, engineClient, lockRole, object, requestId, result,
   statusTool, syncHistory, text, unpackEvent, type Peer, type TaskEvent } from "./shared.ts";
 
 const REQUEST = "dokana:request", RESULT = "dokana:result";
@@ -127,14 +127,14 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  lockRole(pi, ["delegate", "task_status", "cancel"], "jester", async (ctx) => {
+  lockRole(pi, ["delegate", "task_status", "cancel"], "alfred", async (ctx) => {
     close();
     try {
       // Load inside session_start so missing/broken model code cannot disable the extension itself.
-      const { applyJesterModel } = await import("./model-config.ts");
-      await applyJesterModel(pi, ctx);
+      const { applyAlfredModel } = await import("./model-config.ts");
+      await applyAlfredModel(pi, ctx);
     } catch (error) {
-      throw new Error(`Dokana: could not configure Jester model: ${String(error)}`, { cause: error });
+      throw new Error(`Dokana: could not configure Alfred model: ${String(error)}`, { cause: error });
     }
     if (!ctx.sessionManager.getSessionFile()) return;
     const front: Front = { ctx, client: engineClient(() => discover(ctx)) };
@@ -159,12 +159,12 @@ export default function (pi: ExtensionAPI) {
     return active.client;
   }
 
-  pi.registerTool({ ...delegateTool(ALFRED_TARGET), executionMode: "sequential",
-    description: "Queue new work or continue a completed task on this branch with Alfred and return the new task ID.",
+  pi.registerTool({ ...delegateTool(SPECIALIST_ROLES), executionMode: "sequential",
+    description: "Queue new work for a specialist or continue a completed task with the same specialist on this branch. Results arrive as background messages.",
     async execute(callId, input, signal, _update, ctx) {
       const client = clientFor(ctx), manager = ctx.sessionManager, session = manager.getSessionId();
       const request_id = requestId(ctx, callId, "delegate");
-      const params = await delegation(ctx, ALFRED_TARGET, input);
+      const params = await delegation(ctx, SPECIALIST_ROLES, input);
       signal?.throwIfAborted();
       if (params.task_id !== undefined && !branchTasks(ctx).tasks.has(params.task_id)) {
         throw new Error("Dokana: task is not on this branch");
