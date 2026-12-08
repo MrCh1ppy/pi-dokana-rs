@@ -160,7 +160,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.registerTool({ ...delegateTool(SPECIALIST_ROLES), executionMode: "sequential",
-    description: "Queue new work for a specialist or continue a completed task with the same specialist on this branch. Results arrive as background messages.",
+    description: "Queue work for a specialist. New task: pass only role and prompt. Do not include task_id. Continue a task: also pass the actual task_id returned for the latest completed task with the same role on this branch. Never use a placeholder. Results arrive as background messages.",
     async execute(callId, input, signal, _update, ctx) {
       const client = clientFor(ctx), manager = ctx.sessionManager, session = manager.getSessionId();
       const request_id = requestId(ctx, callId, "delegate");
