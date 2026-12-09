@@ -270,7 +270,7 @@ impl Supervisor {
                 "reason":"Pi worker supervisor failed",
                 "error":safe_error(&error.to_string()),"task_id":id,"generation":generation,
             });
-            messages.attach_partials(&mut result);
+            messages.augment_supervisor_failure(&mut result);
             let failure = json!({"task_id":id,"generation":generation,"status":"needs_review","result":result});
             if let Ok(value) = self.db.call("finish", failure).await {
                 self.dispatch(&value).await;

@@ -68,6 +68,6 @@ P0 validation on installed Pi 1.8.0 with isolated sessions and a loopback provid
 | `python3 tests/e2e/live_transport.py`; `python3 tests/e2e/claim_window.py` | Both passed |
 | `ruff check tests/e2e/{run,live_transport}.py`; `git diff --check`; `bash -n packaging/pack-linux.sh` | Pass |
 
-The partial-response failure matrix uses controlled native streams, not a remote provider. Package build/install smoke is reserved for the packaging phase.
+The partial-response failure matrix uses controlled native streams, not a remote provider. It checks a provider error followed by either a mismatched session probe or process exit 19: each sole `needs_review` event retains the supervisor cause, the sanitized `assistant_diagnostic`, and one top-level `partial_responses` list. Package build/install smoke is reserved for the packaging phase.
 
 The earlier success-path scripts always supplied a nonempty marker. Marker searches in serialized task results and foreground messages detect a missing marker, but do not distinguish plain prose from JSON-encoded blocks and never exercise a provider-produced `content: []`. `result-frames` prints all three observations before failing against an older engine/extension that reports empty results as `completed` or displays JSON blocks instead of prose.

@@ -108,7 +108,7 @@ def fake_pi():
             return  # Leave the pipe open without consuming another byte.
         for line in sys.stdin:
             control.send(**json.loads(line))
-        os._exit(19 if prompt["message"] == "exit-failure" else 0)
+        os._exit(19 if prompt["message"] in ("exit-failure", "stage-error-exit") else 0)
 
     Thread(target=forward, daemon=True).start()
     while True:
@@ -413,8 +413,11 @@ def exercise(root, listener, token, path):
     pi.send(**probe(pi, reopened))
     extra = [pressure, missing_start]
     partials = {}
+    compound = {}
     for case in (
         "stage-error",
+        "stage-error-probe",
+        "stage-error-exit",
         "stage-abort",
         "missing-final",
         "exit-failure",
@@ -453,7 +456,7 @@ def exercise(root, listener, token, path):
                 "rpc_id": cmd["id"],
             }
             continue
-        if case in ("stage-error", "stage-abort", "missing-final"):
+        if case.startswith("stage-error") or case in ("stage-abort", "missing-final"):
             turn(pi, "A")
             if case == "missing-final":
                 pi.send(type="turn_start")
@@ -461,17 +464,21 @@ def exercise(root, listener, token, path):
                 turn(
                     pi,
                     "never expose failed B",
-                    "error" if case == "stage-error" else "aborted",
+                    "error" if case.startswith("stage-error") else "aborted",
                 )
             pi.send(type="agent_end", messages=[])
             partials[task] = (
                 ["A"],
                 {
                     "stage-error": "fixture provider error",
+                    "stage-error-probe": "identity changed",
+                    "stage-error-exit": "status Some(19)",
                     "stage-abort": "aborted",
                     "missing-final": "without a final assistant",
                 }[case],
             )
+            if case in ("stage-error-probe", "stage-error-exit"):
+                compound[task] = partials[task][1]
         elif case != "missing-hook":
             end_run(pi)
         if case in ("exit-failure", "wrong-session"):
@@ -499,6 +506,7 @@ def exercise(root, listener, token, path):
             **{
                 "queued-idle": {"pendingMessageCount": 1},
                 "wrong-session": {"sessionId": "other"},
+                "stage-error-probe": {"sessionId": "other"},
                 "wrong-file": {"sessionFile": "other"},
                 "bad-probe": {"isStreaming": 0},
                 "busy-without-activity": {"isCompacting": True},
@@ -522,6 +530,18 @@ def exercise(root, listener, token, path):
             json.loads(payload)["partial_responses"] == expected and reason in payload
         ), payload
         assert "never expose failed B" not in payload, payload
+        if task in compound:
+            report = json.loads(payload)
+            assert (
+                compound[task] in report["error"]
+                and report["reason"] == "Pi worker supervisor failed"
+            ), report
+            tail = report.get("assistant_diagnostic", {})
+            assert (
+                tail.get("stop_reason") == "error"
+                and tail.get("error") == "fixture provider error"
+            ), report
+            assert "partial_responses" not in tail and "content" not in tail, report
     for task in extra:
         assert rows.pop(task) == "needs_review"
     assert rows.pop(prepared) == "completed"

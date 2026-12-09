@@ -59,6 +59,8 @@ pub(crate) struct Messages {
     // One closed occurrence is retained for exact duplicate-end detection, never as history.
     occurrence: Occurrence,
     responses: Vec<String>,
+    // Sanitized failed settlement, retained if a later supervisor check also fails.
+    failed_tail: Option<Value>,
     settled_aborted: bool,
 }
 #[derive(Default)]
@@ -73,7 +75,13 @@ impl Messages {
         self.occurrence = Occurrence::None;
         self.settled_aborted = false;
     }
-    pub fn attach_partials(&self, diagnostic: &mut Value) {
+    pub fn augment_supervisor_failure(&self, diagnostic: &mut Value) {
+        if let Some(tail) = &self.failed_tail {
+            diagnostic["assistant_diagnostic"] = tail.clone();
+        }
+        self.attach_partials(diagnostic);
+    }
+    fn attach_partials(&self, diagnostic: &mut Value) {
         // An aborted real Pi run may skip the fence. Keep that observation even
         // if the supervisor (not the normal final-message path) publishes failure.
         if self.settled_aborted {
@@ -84,7 +92,7 @@ impl Messages {
         }
     }
     pub fn result(
-        &self,
+        &mut self,
         task_id: &str,
         generation: i64,
         pid: Option<u32>,
@@ -103,6 +111,7 @@ impl Messages {
                 body = json!({"prior_responses": prior, "final": body});
             }
         } else {
+            self.failed_tail = Some(body.clone()); // before partial responses are attached
             self.attach_partials(&mut body);
         }
         (status, body)
@@ -137,6 +146,7 @@ impl Messages {
                     match &self.occurrence {
                         Occurrence::OpenAssistant => {
                             if let Some(text) = final_text(m) {
+                                self.failed_tail = None;
                                 self.responses.push(text);
                             }
                             self.occurrence = Occurrence::Closed(m.clone());
@@ -348,21 +358,21 @@ mod tests {
     #[test]
     fn stages_are_occurrences_not_timestamps_text_or_summary_echoes() {
         let mut m = Messages::default();
-        let body = |m: &Messages| m.result("t", 1, None, &[]).1;
+        let body = |m: &mut Messages| m.result("t", 1, None, &[]).1;
         m.receive(&json!({"type":"agent_start"})).unwrap();
         turn(&mut m, answer("A"));
-        assert_eq!(body(&m), "A");
+        assert_eq!(body(&mut m), "A");
         turn(&mut m, answer("A"));
-        assert_eq!(body(&m), json!({"prior_responses":["A"], "final":"A"}));
+        assert_eq!(body(&mut m), json!({"prior_responses":["A"], "final":"A"}));
         m.receive(&json!({"type":"agent_end","messages":[answer("A"),answer("A")]}))
             .unwrap();
         m.receive(&json!({"type":"agent_start"})).unwrap();
-        assert_eq!(body(&m)["partial_responses"], json!(["A", "A"]));
+        assert_eq!(body(&mut m)["partial_responses"], json!(["A", "A"]));
         let mut b = answer("");
         b["content"] = json!([{"type":"thinking","thinking":"hidden"},{"type":"text","text":" B "},{"type":"text","text":" C\n","textSignature":"opaque"}]);
         turn(&mut m, b);
         assert_eq!(
-            body(&m),
+            body(&mut m),
             json!({"prior_responses":["A","A"], "final":" B  C\n"})
         );
         assert!(m
@@ -398,6 +408,12 @@ mod tests {
             assert!(!diag.to_string().contains("failed text"));
         }
         turn(&mut m, answer("retry succeeded"));
+        let mut report = json!({});
+        m.augment_supervisor_failure(&mut report);
+        assert_eq!(
+            report,
+            json!({"partial_responses":["prior","retry succeeded"]})
+        );
         assert_eq!(
             m.result("t", 1, None, &[]).1,
             json!({"prior_responses":["prior"],"final":"retry succeeded"})
