@@ -934,7 +934,9 @@ def fence_race(binary, engine):
         assert second.wait(TIMEOUT) and (pi.cwd/'ack-1').exists()
         assert send('steer',correction)['disposition']=='queued'
         finish_second.set()
-        pi.delivery('e2e-result-fence-confirmed',task)
+        event = pi.delivery('e2e-result-fence-confirmed',task)['message']
+        assert event['details']['result'] == {'prior_responses':['original done','follow-up done'], 'final':'e2e-result-fence-confirmed'}, event
+        assert text(event).split('\n', 1)[1] == 'original done\n\nfollow-up done\n\ne2e-result-fence-confirmed'
         assert (pi.cwd/'ack-2').exists() and len(pids)==1
         assert [text(m) for m in saved_messages(node_path(pi,task)) if m['role']=='user']==[job,follow,correction]
         with journal(pi) as db:
@@ -998,6 +1000,18 @@ def steer_follow_up(binary, engine):
     worker_pids = {key: set() for key in jobs}
     tasks = {}
 
+    stages = {"one": [steered['one'], marker['one']], "two": [initial['two'], steered['two'], marker['two']]}
+    model_deliveries = {}
+
+    def check_delivery(key, event):
+        expected = stages[key]
+        message = event['message']
+        assert message['details']['result'] == {'prior_responses': expected[:-1], 'final': expected[-1]}, message
+        body = text(message)
+        assert all(body.count(stage) == 1 for stage in expected), body
+        assert sorted(expected, key=body.index) == expected, body
+        assert model_deliveries[key] == [body], model_deliveries
+
     def worker_reply(key, users, pid, messages):
         assert users[0] == jobs[key], users
         requests[key].append(users[:])
@@ -1032,6 +1046,8 @@ def steer_follow_up(binary, engine):
         latest = users[-1]
         if messages[-1]["role"] != "tool":
             for key in jobs:
+                if marker[key] in latest:
+                    model_deliveries.setdefault(key, []).append(latest)
                 if latest.startswith(f"e2e-message-{key}-steer "):
                     return tool(f"message_{key}_steer", "steer", task_id=latest.split()[1], message=steer[key])
                 if latest.startswith(f"e2e-message-{key}-follow "):
@@ -1076,6 +1092,7 @@ def steer_follow_up(binary, engine):
         assert delivery["message"]["details"]["status"] == "completed", delivery
         pi.assistant("e2e foreground consumed result", start)
         pi.settled(start)
+        check_delivery('one', delivery)
         assert requests["one"] == [[jobs["one"]], [jobs["one"], steer["one"]], [jobs["one"], steer["one"]],
                                    [jobs["one"], steer["one"], follow["one"]]], requests["one"]
         assert len(worker_pids["one"]) == 1 and pi.proc.pid not in worker_pids["one"], worker_pids["one"]
@@ -1116,6 +1133,7 @@ def steer_follow_up(binary, engine):
         assert delivery["message"]["details"]["status"] == "completed", delivery
         pi.assistant("e2e foreground consumed result", start)
         pi.settled(start)
+        check_delivery('two', delivery)
         assert requests["two"] == [[jobs["two"]], [jobs["two"], steer["two"]],
                                    [jobs["two"], steer["two"], follow["two"]]], requests["two"]
         assert len(worker_pids["two"]) == 1 and pi.proc.pid not in worker_pids["two"], worker_pids["two"]
@@ -1126,6 +1144,14 @@ def steer_follow_up(binary, engine):
         with observe(pi) as (rpc, _):
             until("message results acknowledged", lambda: True if rpc("poll") == {"empty": True} else None,
                   pi.diagnostics)
+            # Simulate loss of the durable ACK after Pi saved this multi-stage event.
+            event_id = delivery['message']['details']['event_id']
+            with closing(sqlite3.connect(journal_path(pi))) as db:
+                assert db.execute('UPDATE events SET acked=0 WHERE id=? AND acked=1', (event_id,)).rowcount == 1
+                db.commit()
+            until('saved multi-stage event acknowledged again', lambda: True if rpc('poll') == {'empty': True} else None, pi.diagnostics)
+            entries = pi.rpc('get_entries')['entries']
+            assert sum(e.get('customType') == 'dokana:result' and e['details']['event_id'] == event_id for e in entries) == 1
             rpc("steer", task_id=tasks["two"], message="must not cross branches", request_id="m1-branch",
                 anchors=[], error="message not sent: task is not on this branch")
             rpc("steer", task_id=tasks["two"], message="   ", request_id="m1-blank", anchors=[anchor],
@@ -1146,17 +1172,28 @@ def hot_wait(binary, engine):
     parent = "e2e-job-parent"
     child = Gate("e2e-job-child", "explorer")
     parent_result = "e2e-result-parent"
+    pre_wait = "parent response before wait"
+    after_stage = "now delegate and wait"
+    parent_ready, parent_release = Event(), Event()
     parent_pids = []
     receipt = {}
 
     def reply(request, pid):
         messages, users, tools = split_messages(request)
         if users[0] == child.job:
-            return child.reply(request, pid)
+            if child.pid is None:
+                child.reply(request, pid)
+                return 'child first answer'
+            assert child.pid == pid and users[-1] == 'fixture second stage', messages
+            return child.marker
         if users[0] != parent:
             return frontend_reply(messages, users, tools)
         assert request["model"] == role_model("alfred"), request["model"]
         last = messages[-1]
+        if users == [parent]:
+            parent_ready.set()
+            assert parent_release.wait(TIMEOUT)
+            return pre_wait
         if not parent_pids:
             if last["role"] == "user":
                 with observe(pi, worker=pid) as (rpc, _):
@@ -1167,11 +1204,11 @@ def hot_wait(binary, engine):
             assert denied["isError"], denied
         parent_pids.append(pid)
         if len(parent_pids) == 1:
-            assert users == [parent] and "delegate" in tools, request
+            assert users == [parent, after_stage] and "delegate" in tools, request
             return tool("e2e_child", "delegate", role=child.role, prompt=child.job)
         assert pid == parent_pids[0], f"parent did not stay hot: {parent_pids}"
         if len(parent_pids) == 2:
-            assert users == [parent] and "wait" in tools, request
+            assert users == [parent, after_stage] and "wait" in tools, request
             assert last.get("tool_call_id") == "e2e_child", last
             receipt.update(json.loads(text(last)))
             assert receipt["task_id"] and receipt["request_id"], receipt
@@ -1183,7 +1220,10 @@ def hot_wait(binary, engine):
         assert len(parent_pids) == 4 and last.get("tool_call_id") == "e2e_wait_ready", last
         event = json.loads(text(last))
         assert event["task_id"] == receipt["task_id"] and event["status"] == "completed", event
-        assert event["result"] == child.marker, event
+        assert event['result'] == f'child first answer\n\n{child.marker}', event
+        recorded = saved_tool_result(pi, 'e2e_wait_ready')['details']
+        assert recorded['result'] == {'prior_responses': ['child first answer'], 'final': child.marker}, recorded
+        assert recorded['event_id'] == event['event_id'] and recorded['worker_id'] == parent_id
         return parent_result
 
     def pending_wait(pi):
@@ -1196,17 +1236,20 @@ def hot_wait(binary, engine):
             assert body.get("waiting") is True and body.get("terminate") is True, msg
         return msg
 
-    with launch(binary, reply, [FRONTEND], engine) as pi:
+    with launch(binary, reply, [FRONTEND], engine, bridge=HERE/'staged-child.ts') as pi:
         try:
             with observe(pi) as (rpc, _):
-                parent_id, _ = submit_alfred(rpc, parent)
+                parent_id, anchor = submit_alfred(rpc, parent)
+                assert parent_ready.wait(TIMEOUT)
+                assert rpc('follow_up', task_id=parent_id, anchors=[anchor], message=after_stage)['disposition'] == 'queued'
+                parent_release.set()
             child_pid = child.started(pi)
             until("worker wait returned waiting + terminate", lambda: pending_wait(pi), pi.diagnostics)
             assert len(parent_pids) == 2 and parent_pids[0] not in (child_pid, pi.proc.pid), parent_pids
             assert Path(f"/proc/{parent_pids[0]}").exists(), "parent exited while waiting for child"
             with observe(pi) as (rpc, _):
                 child.release.set()
-                completed(pi, rpc, parent_id, parent_result)
+                completed(pi, rpc, parent_id, {'prior_responses': [pre_wait], 'final': parent_result})
             assert len(parent_pids) == 4, parent_pids
         finally:
             child.release.set()

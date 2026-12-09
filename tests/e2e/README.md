@@ -30,7 +30,7 @@ python3 tests/e2e/claim_window.py       # Separate crash test; uses PI_CLI / DOK
 | `smoke` | Real Pi RPC selects the loopback model, executes a tool from `probe.ts`, feeds its result back to the model, and navigates between sibling branches in one session. |
 | `plugin` | Ordinary Pi keeps its own model, thinking level, system prompt, native tools (including a real `ls` call), and another extension's tool. A specialist task can be queried and completes while another Pi session is open; it remains pending until Pi switches back, then arrives once and is ACKed. A second task is cancelled through the frontend and produces a terminal delivery. The test config deliberately omits `[agents.alfred]`. |
 | `roles` | Frontend Alfred answers a chat turn without starting the engine and delegates directly to all six specialists. The test checks each role's model, thinking level and exact tools. Explorer reads a fixture but cannot write or delegate; Low Worker writes a fixture. The frontend rejects self-delegation, the removed role, role-less calls, and `wait`. Results are delivered to Alfred and only the six expected top-level tasks are persisted. |
-| `steer-follow-up` | Frontend Alfred sends `steer` and `follow_up` to a Low Worker whose real bash tool is blocked on a FIFO. After release the command completes, steering changes the next tool to a narrow file read, and the final follow-up runs on the same PID and managed transcript. Each tool receipt matches the request, task and a distinct Pi response ID. The worker receives each message once, in steering-before-follow-up order, across separate model requests, and its final result is delivered normally. A second task receives concurrent frontend RPC deliveries from separate connections; both correlate to that task and are written once. The test also rejects non-branch, blank, missing and already-completed targets with the engine's `message not sent` errors. |
+| `steer-follow-up` | Frontend Alfred sends `steer` and `follow_up` to a Low Worker whose real bash tool is blocked on a FIFO. After release the command completes, steering changes the next tool to a narrow file read, and the final follow-up runs on the same PID and managed transcript. Each tool receipt matches the request, task and a distinct Pi response ID. The worker receives each message once, in steering-before-follow-up order, across separate model requests, and both the custom event and Alfred's next provider request contain all complete responses in order, once. Reopening the saved event's ACK verifies that history dedup does not append the body twice. A second task receives concurrent frontend RPC deliveries from separate connections; both correlate to that task and are written once. The test also rejects non-branch, blank, missing and already-completed targets with the engine's `message not sent` errors. |
 | `workspace-bash` | Real frontend Alfred registers Pi 1.8's native `bash` tool. The test checks the standard `command`/`timeout` schema, runs `printf` and `pwd`, exercises the timeout error, and confirms that the removed `{op, path}` form fails schema validation without changing workspace fixtures or starting the engine. |
 | `workspace-tools` | Real frontend Alfred exposes only the expected nine tools. `ls` lists one workspace directory; `find_exact` checks exact basenames; `read` reads bounded UTF-8 text from one regular file. Checks traversal and symlink rejection, non-regular files, and truncation without starting the engine. |
 | `concurrent` | Two direct delegations reach the gated model in distinct specialist Pi processes. B completes via the real engine while A is still blocked. |
@@ -48,5 +48,22 @@ Run a single scenario with `tests/e2e/run.py <scenario>`; `--engine PATH` overri
 Each integration case writes `[agents.<role>]` model and thinking settings to `$HOME/.pi/agent/pi-dokana.toml` under a fresh temporary `HOME`. Pi settings, sessions, workspace files and engine state are also isolated; no user configuration is modified. Frontend Alfred starts with a different CLI model (the smoke model) so the test detects a missing TOML override. The loopback provider checks the model ID and `reasoning_effort` on the wire, and the driver checks `DOKANA_IDENTITY` in each engine-launched Pi process that makes a model request. The driver cleans up its own child processes, including detached engine processes, before deleting scratch state.
 
 `cancel`, `recovery`, and `claim_window.py` use Linux pidfds (kernel 5.3+) to observe exact processes.
+
+### M1.1 P0 verification
+
+At `1900dfe` the strengthened `tests/e2e/run.py steer-follow-up` failed as intended: the delivered `details.result` was just `"e2e-result-message-one"`, missing `e2e-steered-result-one`. The assertion compares the exact event result and the provider-visible body, not merely the worker history. `hot-wait` now also checks a two-stage child wait receipt (raw details versus rendered content) and a parent response from before it parked. `history` checks a continued task returns only its own response despite the earlier answer being visible in the model context.
+
+P0 validation on installed Pi 1.8.0 with isolated sessions and a loopback provider:
+
+| Command | Result |
+|---|---|
+| `cargo fmt --check`; `cargo build --offline --locked` | Pass |
+| `cargo test --offline --locked` | 33 passed |
+| `node --test extensions/tests/{model-config,task-result}.test.ts` | 5 passed |
+| `PYTHONUNBUFFERED=1 tests/e2e/run.py all` | All 16 passed |
+| `python3 tests/e2e/live_transport.py`; `python3 tests/e2e/claim_window.py` | Both passed |
+| `ruff check tests/e2e/{run,live_transport}.py`; `git diff --check`; `bash -n packaging/pack-linux.sh` | Pass |
+
+The partial-response failure matrix uses controlled native streams, not a remote provider. Package build/install smoke is reserved for the packaging phase.
 
 The earlier success-path scripts always supplied a nonempty marker. Marker searches in serialized task results and foreground messages detect a missing marker, but do not distinguish plain prose from JSON-encoded blocks and never exercise a provider-produced `content: []`. `result-frames` prints all three observations before failing against an older engine/extension that reports empty results as `completed` or displays JSON blocks instead of prose.

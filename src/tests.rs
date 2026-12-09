@@ -536,7 +536,7 @@ fn worker_capabilities_are_bound_to_worker_and_generation() {
 
 #[test]
 fn pi_final_message_requires_stop_and_nonempty_text() {
-    let message = json!({"provider":"local","model":"safe","stopReason":"stop","content":[{"type":"thinking","thinking":"private reasoning"},{"type":"text","text":"Final report"}]});
+    let message = json!({"role":"assistant","provider":"local","model":"safe","stopReason":"stop","content":[{"type":"thinking","thinking":"private reasoning"},{"type":"text","text":"Final report"}]});
     let (status, result) = pi_result(Some(&message), false, "task", 7, Some(42), &[]);
     assert_eq!(status, "completed");
     assert_eq!(result, "Final report");
@@ -1000,7 +1000,7 @@ fn early_settled_parent_exposes_unawaited_child_state() {
     let terminal = call(
         &mut db,
         "settled",
-        json!({"worker_id":"parent","generation":pg,"result":"parent done","exited":true}),
+        json!({"worker_id":"parent","generation":pg,"result":{"prior_responses":["first"],"final":"parent done"},"exited":true}),
     );
     assert_eq!(terminal["action"], "finish");
     let state = call(&mut db, "task_status", json!({"task_id":"parent"}));
@@ -1014,7 +1014,7 @@ fn early_settled_parent_exposes_unawaited_child_state() {
     assert_eq!(
         event["event"]["result"],
         json!({
-            "assistant_result":"parent done","unawaited":[{"task_id":"child","status":"queued"}]
+            "assistant_result":{"prior_responses":["first"],"final":"parent done"},"unawaited":[{"task_id":"child","status":"queued"}]
         })
     );
     assert_eq!(

@@ -1,3 +1,4 @@
+import { resultText } from "./task-result.ts";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -125,7 +126,7 @@ export function registerFrontendTasks(pi: ExtensionAPI, { specialistMessages = f
         } else if (event.anchor && anchors.has(event.anchor)) {
           const triggerTurn = !!ctx.model && (ctx.mode === "tui" || ctx.mode === "rpc");
           const details = { ...event, session };
-          const body = typeof event.result === "string" ? event.result : JSON.stringify(event.result);
+          const body = resultText(event.status, event.result);
           pi.sendMessage({ customType: RESULT, display: true, details,
             content: `Task ${event.task_id} ${event.status}:\n${body}` }, { triggerTurn });
           // Pi is normally busy synchronously. Inside agent_settled, Pi can defer the start.

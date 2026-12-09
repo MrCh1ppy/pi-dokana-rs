@@ -3,6 +3,7 @@ import {
   createLsToolDefinition, createReadToolDefinition, createWriteToolDefinition,
   type ExtensionAPI, type ExtensionContext, type SessionEntry, type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import { presentResult } from "./task-result.ts";
 import { Type } from "typebox";
 import { registerWorkerLifecycle, workerPeer } from "./worker-lifecycle.ts";
 import { SPECIALIST_ROLES, WRITE_ROLES, delegateTool, delegation, engineClient, isEventId, lastAssistant,
@@ -97,7 +98,7 @@ export default function (pi: ExtensionAPI) {
         if (ctx.sessionManager.getBranch().some((entry) => receipt(entry) === event.event_id)) {
           return result({ already_delivered: true, event_id: event.event_id, task_id: event.task_id });
         }
-        return { ...result(event), details: { ...event, worker_id: peer.worker_id } };
+        return { ...result({ ...event, result: presentResult(event.status, event.result) }), details: { ...event, worker_id: peer.worker_id } };
       }
       const body = object(reply);
       if (body?.waiting === true && body.terminate === true) return result(body, true);

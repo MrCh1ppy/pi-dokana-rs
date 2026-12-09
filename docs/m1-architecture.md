@@ -13,6 +13,20 @@ A message is an operation on one active task, not a job, continuation or durable
 | `protocol` | Bind lifecycle requests to authenticated self, not caller-supplied identities. Enqueue in order, resolve asynchronous replies without blocking the connection reader. |
 | TypeScript | Frontend tools build engine requests and render receipts. Branch anchors come from the runtime's current Pi branch, not model arguments. Worker hooks report versioned activity/fence events and await acknowledgements; they neither inspect queues nor decide completion. |
 
+## M1.1 P0: task-scoped responses
+
+A task generation owns one in-memory Pi `Messages` collector from claim through exit (including the supervisor error path). A new delegation starts empty even when Pi opens an existing transcript. A wait/resume prompt or `agent_start` resets only the current observation. Nothing queries Pi history, persists intermediate stages, counts input receipts, or emits intermediate terminal events.
+
+On the ordered stdout stream a `message_start` opens an occurrence. Only the authoritative assistant `message_end` closes it and contributes text. Matching repeated ends do nothing; a conflicting end fails closed. A new turn can contribute identical text with the same timestamp. `turn_end` and `agent_end` echoes never contribute. A stage must be an assistant `stop` with nonblank concatenated text and no `toolCall` block. Text block order and whitespace are unchanged; thinking, signatures, tool output, and failed attempts are not answers. No prose-based progress detection is attempted.
+
+The latest observation, not the last successful stage, determines whether the final response qualifies. The existing fence, probe, generation and exit checks still determine whether the task can complete. One successful answer remains a JSON string. Several become `{"prior_responses":["A", "B"],"final":"C"}`. On failure the existing diagnostic can carry `partial_responses` containing only observed complete answers. Cancel and daemon-crash transactions do not depend on recovering in-memory stages. No schema change or replay.
+
+Frontend `poll` and worker `wait` share `extensions/task-result.ts`: successful stages appear in order, partial answers are labelled separately from the diagnostic, and the `completed_with_unawaited` wrapper retains its child list. The original event and result remain available as Pi message/tool details; the wait content retains its JSON receipt envelope. History dedup and ACK still use the event ID, never answer text.
+
+**Phase boundary.** Structured live-delivery errors, pure worker completion-state extraction, `accepting_messages`, Alfred tool policies and isolated package installation are later M1.1 phases; P0 changes only task results.
+
+## M1 protocol
+
 **Trust.** A frontend token identifies the trusted branch-attesting client for this daemon scope; Rust compares its attested anchor set to the persisted target anchor. Rust does not independently reconstruct the Pi branch graph. Worker credentials bind a process to its own task and generation. Transport IDs are not credentials.
 
 **Run protocol.** Prompt sent → closed, awaiting positive `Active` v1 and its native stdout `agent_start` → open a fresh activation → `BeforeIdle` for that activation seals the gate → reconcile all already-written commands → ACK the fence and retain its proof. The hook returns nothing; Pi now rechecks its queues. Another authenticated `Active` advances the activation and invalidates the previous proof and settlement candidate. The bridge increments a callback `sequence` for each notification on this connection, across waits/resumes. This is not an activation ID: Rust allocates the next per-process activation in the `Active` ACK; `BeforeIdle` must echo it with the next sequence. A stale sequence, wrong activation or wrong connection cannot seal the gate. The inbox is never reused. Cancel and first-byte write contend on the same Rust gate; partial JSONL failure invalidates the stream. No callback can set a durable status.

@@ -5,6 +5,7 @@ Run python3 tests/e2e/live_transport.py after cargo build. No Pi installation re
 
 import json
 import os
+import select
 from pathlib import Path
 import socket
 import sqlite3
@@ -107,7 +108,7 @@ def fake_pi():
             return  # Leave the pipe open without consuming another byte.
         for line in sys.stdin:
             control.send(**json.loads(line))
-        os._exit(0)
+        os._exit(19 if prompt["message"] == "exit-failure" else 0)
 
     Thread(target=forward, daemon=True).start()
     while True:
@@ -190,7 +191,27 @@ def exercise(root, listener, token, path):
             },
         }
 
-    a.send(type="agent_end", messages=[])
+    def turn(peer, body="final", stop="stop"):
+        message = {
+            "role": "assistant",
+            "stopReason": stop,
+            "content": [{"type": "text", "text": body}],
+        }
+        if stop == "error":
+            message["errorMessage"] = "fixture provider error"
+        peer.send(type="turn_start")
+        peer.send(
+            type="message_start",
+            message={**message, "content": [], "stopReason": "pending"},
+        )
+        peer.send(type="message_end", message=message)
+        peer.send(type="turn_end", message=message, toolResults=[])
+        return message
+
+    def end_run(peer):
+        peer.send(type="agent_end", messages=[turn(peer)])
+
+    end_run(a)
     a.send(fence=True, witness=True)
     assert a.recv() == {"fence_sent": True}
     answer(a, two, "handled")
@@ -201,14 +222,6 @@ def exercise(root, listener, token, path):
     receipt(3, three, tb, "queued")
 
     def settle(peer):
-        peer.send(
-            type="message_end",
-            message={
-                "role": "assistant",
-                "content": [{"type": "text", "text": "final"}],
-                "stopReason": "stop",
-            },
-        )
         peer.send(type="agent_settled", aborted=False)
 
     def probe(peer, task, cmd=None, **overrides):
@@ -265,13 +278,31 @@ def exercise(root, listener, token, path):
     assert b.recv()["fence_reply"]["result"] == {"ok": True}
     b.send(open=True)
     assert b.recv()["opened"] == {"ok": True, "activation": 2}
-    send(6, "steer", tb, "b")
-    assert b.recv()["message"] == "6"
+    # Hook ACK and stdout use separate channels. Only the frame on Pi's pipe
+    # proves admission; an early, definitely-not-sent call has no such frame.
+    deadline = time.monotonic() + 5
+    request_id = 6
+    while True:
+        send(request_id, "steer", tb, "b")
+        ready, _, _ = select.select(
+            [b.sock, client.sock], [], [], max(0, deadline - time.monotonic())
+        )
+        if b.sock in ready:
+            assert b.recv()["message"] == str(request_id)
+            break
+        assert client.sock in ready, "reopened native activation never admitted a frame"
+        rejection = client.recv()
+        assert (
+            rejection["id"] == request_id
+            and "message not sent: worker is not accepting"
+            in rejection["error"]["message"]
+        ), rejection
+        request_id += 1000
     client.request(7, "cancel", task_id=tb)
     replies = {r["id"]: r for r in [client.recv(), client.recv()]}
     assert (
         replies[7]["result"]["cancelled"]
-        and "status unknown" in replies[6]["error"]["message"]
+        and "status unknown" in replies[request_id]["error"]["message"]
     ), replies
     c, tc = start("c")
     send(8, "follow_up", tc, "c")
@@ -280,17 +311,10 @@ def exercise(root, listener, token, path):
     closed = client.recv()
     assert closed["id"] == 8 and "status unknown" in closed["error"]["message"], closed
     d, td = start("d")
+    end_run(d)
     d.send(fence=True)
     assert d.recv()["fence_sent"] and d.recv()["fence_reply"]["result"]["ok"]
-    d.send(
-        type="message_end",
-        message={
-            "role": "assistant",
-            "content": [{"type": "text", "text": "done"}],
-            "stopReason": "stop",
-        },
-    )
-    d.send(type="agent_settled", aborted=False)
+    settle(d)
     client.request(9, "cancel", task_id=td)
     assert client.recv()["id"] == 9
     db = sqlite3.connect(next(root.glob("dokana/*/journal.sqlite")))
@@ -318,6 +342,7 @@ def exercise(root, listener, token, path):
     pi, reopened = start("obsolete-probe")
 
     def fenced(pi):
+        end_run(pi)
         pi.send(fence=True)
         assert pi.recv()["fence_sent"] and pi.recv()["fence_reply"]["result"]["ok"]
 
@@ -353,7 +378,13 @@ def exercise(root, listener, token, path):
     settle(pi)
     pi.send(**probe(pi, reopened))
     extra = [pressure, missing_start]
+    partials = {}
     for case in (
+        "stage-error",
+        "stage-abort",
+        "missing-final",
+        "exit-failure",
+        "disconnect-after-stage",
         "queued-idle",
         "wrong-session",
         "wrong-file",
@@ -384,11 +415,45 @@ def exercise(root, listener, token, path):
                 )
             assert "status unknown" in client.recv()["error"]["message"]
             continue
-        if case not in ("missing-hook", "missing-fence"):
+        if case in ("stage-error", "stage-abort", "missing-final"):
+            turn(pi, "A")
+            if case == "missing-final":
+                pi.send(type="turn_start")
+            else:
+                turn(
+                    pi,
+                    "never expose failed B",
+                    "error" if case == "stage-error" else "aborted",
+                )
+            pi.send(type="agent_end", messages=[])
+            partials[task] = (
+                ["A"],
+                {
+                    "stage-error": "fixture provider error",
+                    "stage-abort": "aborted",
+                    "missing-final": "without a final assistant",
+                }[case],
+            )
+        elif case != "missing-hook":
+            end_run(pi)
+        if case in ("exit-failure", "wrong-session"):
+            partials[task] = (
+                ["final"],
+                "status Some(19)" if case == "exit-failure" else "identity changed",
+            )
+        # A native abort may skip BeforeIdle entirely. It must not fall back to A.
+        if case not in ("missing-hook", "missing-fence", "stage-abort"):
             pi.send(fence=True)
             assert pi.recv()["fence_sent"] and pi.recv()["fence_reply"]["result"]["ok"]
-        settle(pi)
-        if case in ("missing-hook", "missing-fence"):
+        if case == "disconnect-after-stage":
+            # Receiving the probe proves Rust consumed the completed response.
+            settle(pi)
+            assert pi.recv()["type"] == "get_state"
+            pi.send(exit=True)
+            partials[task] = (["final"], "Pi worker supervisor failed")
+            continue
+        pi.send(type="agent_settled", aborted=case == "stage-abort")
+        if case in ("missing-hook", "missing-fence", "stage-abort"):
             continue
         frame = probe(
             pi,
@@ -411,6 +476,14 @@ def exercise(root, listener, token, path):
         if len(rows) == 6 + len(extra):
             break
         time.sleep(0.01)
+    for task, (expected, reason) in partials.items():
+        (payload,) = db.execute(
+            "SELECT result FROM events WHERE task_id=?", (task,)
+        ).fetchone()
+        assert (
+            json.loads(payload)["partial_responses"] == expected and reason in payload
+        ), payload
+        assert "never expose failed B" not in payload, payload
     for task in extra:
         assert rows.pop(task) == "needs_review"
     assert rows.pop(prepared) == "completed"
@@ -419,7 +492,7 @@ def exercise(root, listener, token, path):
     assert rows == {ta: "completed", tb: "needs_review", tc: "needs_review"}, rows
     assert db.execute("SELECT COUNT(*) FROM events").fetchone() == (6 + len(extra),)
     print(
-        "PASS reverse IDs, isolated pipes, handled/queued, Pi rejection, pre-settle fence, late input, timeout, cancel, disconnect and one event per task"
+        "PASS reverse IDs, isolated pipes, handled/queued, Pi rejection, pre-settle fence, late input, timeout, cancel, partial responses on failed settlement/transport/exit and one event per task"
     )
 
 

@@ -126,6 +126,7 @@ enum WorkerExit {
 
 struct WorkerRun<'a> {
     id: &'a str,
+    messages: &'a mut Messages,
     generation: i64,
     pid: Option<u32>,
     stderr: Arc<Mutex<Vec<String>>>,
@@ -260,12 +261,16 @@ impl Supervisor {
             workers.insert(id.to_owned(), sender);
         }
         let mut claimed = None;
-        let outcome = self.run_task_inner(id, &mut commands, &mut claimed).await;
+        let mut messages = Messages::default();
+        let outcome = self
+            .run_task_inner(id, &mut commands, &mut claimed, &mut messages)
+            .await;
         if let (Err(error), Some(generation)) = (&outcome, claimed) {
-            let result = json!({
+            let mut result = json!({
                 "reason":"Pi worker supervisor failed",
                 "error":safe_error(&error.to_string()),"task_id":id,"generation":generation,
             });
+            messages.attach_partials(&mut result);
             let failure = json!({"task_id":id,"generation":generation,"status":"needs_review","result":result});
             if let Ok(value) = self.db.call("finish", failure).await {
                 self.dispatch(&value).await;
@@ -280,6 +285,7 @@ impl Supervisor {
         id: &str,
         commands: &mut mpsc::UnboundedReceiver<WorkerCommand>,
         claimed: &mut Option<i64>,
+        messages: &mut Messages,
     ) -> Result<()> {
         let started = self.db.call("start_task", json!({"task_id":id})).await?;
         if started["started"] != true {
@@ -307,15 +313,16 @@ impl Supervisor {
             return Ok(());
         }
         let mut child = self.worker_command(id, generation, &spec, &path)?.spawn()?;
-        let run = WorkerRun {
+        let mut run = WorkerRun {
             id,
+            messages,
             generation,
             pid: child.id(),
             stderr: capture_stderr(&mut child),
         };
         let outcome = self
             .run_worker(
-                &run,
+                &mut run,
                 &mut child,
                 commands,
                 prompt,
@@ -333,7 +340,7 @@ impl Supervisor {
 
     async fn run_worker(
         &self,
-        run: &WorkerRun<'_>,
+        run: &mut WorkerRun<'_>,
         child: &mut Child,
         commands: &mut mpsc::UnboundedReceiver<WorkerCommand>,
         prompt: String,
@@ -430,11 +437,9 @@ impl Supervisor {
             mut result,
         } = exit
         {
-            if let Some(details) = result.as_object_mut() {
-                details.insert("process_exit_code".into(), json!(status.code()));
-                if final_status == "needs_review" {
-                    details.insert("stderr".into(), json!(run.stderr.lock().await.clone()));
-                }
+            if final_status == "needs_review" {
+                result["process_exit_code"] = json!(status.code());
+                result["stderr"] = json!(run.stderr.lock().await.clone());
             }
             let value = self.settle_task(run, &final_status, result, true).await?;
             ensure!(
@@ -504,7 +509,7 @@ impl Supervisor {
 
     async fn drive_worker(
         &self,
-        run: &WorkerRun<'_>,
+        run: &mut WorkerRun<'_>,
         child: &mut Child,
         pipes: (&mut ChildStdin, &mut Lines<BufReader<ChildStdout>>),
         commands: &mut mpsc::UnboundedReceiver<WorkerCommand>,
@@ -515,7 +520,6 @@ impl Supervisor {
         let (input, output) = pipes;
         let mut activity = Activation::default();
         let mut lifecycle: Option<watch::Receiver<()>> = None;
-        let mut messages = Messages::default();
         let mut command = Some(WorkerCommand::Prompt(prompt));
         let mut inbox: Option<Inbox> = None;
         let mut io = Requests::default();
@@ -538,7 +542,7 @@ impl Supervisor {
                 match next {
                     WorkerCommand::Prompt(message) => {
                         activity.prompt()?;
-                        messages = Messages::default();
+                        run.messages.reset_observation();
                         verified = false;
                         io.prompt(&message)?;
                         // Prompt preparation (including extension hooks and model-backed
@@ -674,7 +678,7 @@ impl Supervisor {
                         let stderr = run.stderr.lock().await.join(" | ");
                         return Err(anyhow!("Pi worker {:?} RPC stdout closed (exit code {:?}); stderr: {}", run.pid, status, if stderr.is_empty() { "<empty>" } else { &stderr }));
                     };
-                    let event = match io.decode(&line, &mut messages)? {
+                    let event = match io.decode(&line, run.messages)? {
                         Record::Event(event) => event,
                         Record::Response(id, request, reply) => {
                             match (request, reply) {
@@ -719,14 +723,14 @@ impl Supervisor {
                             settlement=None;
                             verified=false;
                         }
-                        Event::Settled(final_output) => {
+                        Event::Settled => {
                             if activity.settled_epoch()?.is_none(){new_activity_deadline.get_or_insert(Instant::now()+DEADLINE);continue;}
                             inbox = None;
                             checking=None;
                             io.seal();new_activity_deadline=None;
                             if !io.drained() && fence_deadline.is_none(){fence_deadline=Some(Instant::now()+DEADLINE);}
                             let diagnostic = run.stderr.lock().await.clone();
-                            settlement = Some(final_output.result(run.id, run.generation, run.pid, &diagnostic));
+                            settlement = Some(run.messages.result(run.id, run.generation, run.pid, &diagnostic));
                         }
                         Event::Other => (),
                     }
