@@ -47,9 +47,9 @@ fn history_path(scope: &Path, key: &str, fresh: bool) -> Result<PathBuf> {
 }
 
 /// Read-only validation for a session that must already exist. `scope` is the absolute daemon state directory.
-/// Returns the SHA-256 digest of the validated file for comparison immediately before launch.
-pub fn history_fingerprint(scope: &Path, key: &str, cwd: &Path) -> Result<String> {
-    read_history(&history_path(scope, key, false)?, cwd).map(|(_, fingerprint)| fingerprint)
+/// The native header ID and SHA-256 digest come from the same validated open file.
+pub(crate) fn managed_history(scope: &Path, key: &str, cwd: &Path) -> Result<(String, String)> {
+    read_history(&history_path(scope, key, false)?, cwd)
 }
 
 pub(crate) fn prepare_history(
@@ -242,7 +242,7 @@ mod tests {
         assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
         let body = format!("{}\n{}\n", header(&cwd), entry(Value::Null));
         fs::write(&path, &body).unwrap();
-        let fingerprint = history_fingerprint(&scope, KEY, &cwd).unwrap();
+        let (_, fingerprint) = managed_history(&scope, KEY, &cwd).unwrap();
         let (_, id) = prepare_history(&scope, KEY, &cwd, true, Some(&fingerprint)).unwrap();
         assert_eq!(id.as_deref(), Some("test-session"));
         assert!(prepare_history(&scope, KEY, &cwd, false, None).is_err());
@@ -272,20 +272,20 @@ mod tests {
             format!("{good_header}\n{}\n", entry(json!("missing"))),
         ] {
             fs::write(&path, bad).unwrap();
-            assert!(history_fingerprint(&scope, KEY, &cwd).is_err());
+            assert!(managed_history(&scope, KEY, &cwd).is_err());
         }
         fs::remove_file(&path).unwrap();
-        assert!(history_fingerprint(&scope, KEY, &cwd).is_err());
+        assert!(managed_history(&scope, KEY, &cwd).is_err());
         let other = cwd.join("unrelated.jsonl");
         symlink(&other, &path).unwrap();
         assert!(prepare_history(&scope, KEY, &cwd, false, None).is_err());
         assert!(!other.exists());
         let body = format!("{good_header}\n{good_entry}\n");
         fs::write(&other, &body).unwrap();
-        assert!(history_fingerprint(&scope, KEY, &cwd).is_err());
+        assert!(managed_history(&scope, KEY, &cwd).is_err());
         fs::remove_file(&path).unwrap();
         fs::hard_link(&other, &path).unwrap();
-        assert!(history_fingerprint(&scope, KEY, &cwd).is_err());
+        assert!(managed_history(&scope, KEY, &cwd).is_err());
         assert_eq!(fs::read_to_string(other).unwrap(), body);
     }
 }

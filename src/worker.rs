@@ -453,7 +453,9 @@ impl Supervisor {
                 result["process_exit_code"] = json!(status.code());
                 result["stderr"] = json!(run.stderr.lock().await.clone());
             }
-            let value = self.settle_task(run, &final_status, result, true).await?;
+            let value = self
+                .settle_task(run, &final_status, result, Some(&session.id))
+                .await?;
             ensure!(
                 matches!(value["action"].as_str(), Some("finish" | "stale")),
                 "store did not finish the exited Pi worker"
@@ -716,7 +718,7 @@ impl Supervisor {
         );
         activity.parked();
         let value = self
-            .settle_task(run, "completed", Value::Null, false)
+            .settle_task(run, "completed", Value::Null, None)
             .await?;
         let (status, result) = verified.outcome;
         match value["action"].as_str() {
@@ -732,10 +734,11 @@ impl Supervisor {
         run: &WorkerRun<'_>,
         status: &str,
         result: Value,
-        exited: bool,
+        exited_session: Option<&str>,
     ) -> Result<Value> {
         let params = json!({
-            "worker_id":run.id,"generation":run.generation,"status":status,"result":result,"exited":exited,
+            "worker_id":run.id,"generation":run.generation,"status":status,"result":result,
+            "exited":exited_session.is_some(),"verified_native_id":exited_session,
         });
         let value = self.db.call("settled", params).await?;
         self.dispatch(&value).await;

@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+type HistoryCheck<'a> = dyn Fn(&str) -> Result<(String, String)> + 'a;
+
 #[cfg(test)]
 pub(crate) fn db_call(db: &mut Connection, method: &str, p: &Value) -> Result<Value> {
     db_call_with_session_check(db, method, p, &|_| Err(anyhow!("no managed session file")))
@@ -15,7 +17,7 @@ pub(crate) fn db_call_with_session_check(
     db: &mut Connection,
     method: &str,
     p: &Value,
-    check_session: &dyn Fn(&str) -> Result<String>,
+    check_session: &HistoryCheck<'_>,
 ) -> Result<Value> {
     store_call(db, method, p, check_session, &Registry::default())
 }
@@ -24,7 +26,7 @@ pub(crate) fn store_call(
     db: &mut Connection,
     method: &str,
     p: &Value,
-    check_session: &dyn Fn(&str) -> Result<String>,
+    check_session: &HistoryCheck<'_>,
     live: &Registry,
 ) -> Result<Value> {
     match method {
@@ -37,7 +39,7 @@ pub(crate) fn store_call(
         "poll" => poll(db, p),
         "ack" => ack(db, p),
         "wait" => wait(db, p, &|id| live.revoke(id)),
-        "settled" => settled(db, p),
+        "settled" => settled(db, p, check_session),
         "cancel" => cancel(db, p, &|id| live.revoke(id)),
         "recover" => recover(db),
         _ => Err(anyhow!("unknown method")),
@@ -60,11 +62,7 @@ fn selector<'a>(p: &'a Value, name: &str) -> Result<Option<&'a str>> {
     }
 }
 
-fn delegate(
-    tx: &Transaction<'_>,
-    p: &Value,
-    check_session: &dyn Fn(&str) -> Result<String>,
-) -> Result<Value> {
+fn delegate(tx: &Transaction<'_>, p: &Value, check_session: &HistoryCheck<'_>) -> Result<Value> {
     let req = p["request_id"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -166,13 +164,13 @@ fn delegate(
             (None, None) => "source task is not visible on this branch",
             (None, Some(_)) => "source task is not visible to this owner",
         };
-        let (source, key, saved_spec, status): (String, Option<String>, Option<String>, String) = tx.query_row(
-            "SELECT id,session_key,spec,status FROM tasks
+        let (source, key, saved_spec, status, witness): (String, Option<String>, Option<String>, String, Option<String>) = tx.query_row(
+            "SELECT id,session_key,spec,status,completion_sha256 FROM tasks
              WHERE id=COALESCE(?1,(SELECT id FROM tasks WHERE session_key=?2 ORDER BY rowid DESC LIMIT 1))
              AND owner_session_key IS ?3 AND (?3 IS NOT NULL OR
                (owner_worker_id IS NULL AND anchor IN (SELECT value FROM json_each(?4))))",
             params![source, session, owner_session, serde_json::to_string(&anchors)?],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         ).optional()?.ok_or_else(|| anyhow!(not_visible))?;
         let key = key.ok_or_else(|| anyhow!("source task has no session mapping"))?;
         ensure!(
@@ -193,7 +191,7 @@ fn delegate(
             "source task has a different identity"
         );
         ensure!(!session_busy(tx, &key)?, "session has an active task");
-        let fingerprint = check_session(&key)?;
+        let fingerprint = continuation_fingerprint(&key, witness.as_deref(), check_session)?;
         (key, Some(fingerprint), Some(source))
     } else {
         (id.clone(), None, None)
@@ -260,7 +258,7 @@ fn authorize(db: &Connection, peer: &str, method: &str, p: &Value) -> Result<boo
 fn authorized_call(
     db: &mut Connection,
     p: &Value,
-    check_session: &dyn Fn(&str) -> Result<String>,
+    check_session: &HistoryCheck<'_>,
     live: &Registry,
 ) -> Result<Value> {
     let method = p["method"]
@@ -452,11 +450,20 @@ fn session_busy(db: &Connection, key: &str) -> rusqlite::Result<bool> {
     db.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE session_key=? AND status IN ('queued','running','waiting'))", [key], |r| r.get(0))
 }
 
-fn session_status(
-    db: &Connection,
-    p: &Value,
-    check_session: &dyn Fn(&str) -> Result<String>,
-) -> Result<Value> {
+fn continuation_fingerprint(
+    key: &str,
+    witness: Option<&str>,
+    read: &HistoryCheck<'_>,
+) -> Result<String> {
+    let (_, actual) = read(key)?;
+    ensure!(
+        witness == Some("legacy") || witness == Some(actual.as_str()),
+        "session history does not match verified completion"
+    );
+    Ok(actual)
+}
+
+fn session_status(db: &Connection, p: &Value, check_session: &HistoryCheck<'_>) -> Result<Value> {
     ensure!(
         p.get("task_id").is_none(),
         "session_status takes session_id, not task_id"
@@ -479,7 +486,7 @@ fn session_status(
     // successor affects resumability only, including when it is currently active.
     let mut stmt = db.prepare(&format!(
         "SELECT t.session_key,t.id,t.spec,t.status,
-        NOT EXISTS(SELECT 1 FROM tasks h WHERE h.session_key=t.session_key AND h.rowid>t.rowid)
+        NOT EXISTS(SELECT 1 FROM tasks h WHERE h.session_key=t.session_key AND h.rowid>t.rowid), t.completion_sha256
         FROM tasks t JOIN (SELECT MAX(rowid) AS visible FROM tasks WHERE {filter}
         AND session_key IS NOT NULL AND (?2 IS NULL OR session_key=?2) GROUP BY session_key) v
         ON t.rowid=v.visible ORDER BY t.rowid"
@@ -503,7 +510,12 @@ fn session_status(
         let can_resume = head
             && status == "completed"
             && !session_busy(db, &key)?
-            && check_session(&key).is_ok();
+            && continuation_fingerprint(
+                &key,
+                row.get::<_, Option<String>>(5)?.as_deref(),
+                check_session,
+            )
+            .is_ok();
         sessions.push(json!({"session_id":key,"identity":identity,"last_task_id":id,"active_task_id":active.then_some(&id),"status":status,"can_resume":can_resume}));
     }
     if requested.is_some() {
@@ -730,7 +742,7 @@ fn wait(db: &mut Connection, p: &Value, revoke: &dyn Fn(&str)) -> Result<Value> 
     Ok(json!({"waiting":true,"terminate":true}))
 }
 
-fn settled(db: &mut Connection, p: &Value) -> Result<Value> {
+fn settled(db: &mut Connection, p: &Value, read: &HistoryCheck<'_>) -> Result<Value> {
     let id = p["worker_id"]
         .as_str()
         .ok_or_else(|| anyhow!("worker_id required"))?;
@@ -798,7 +810,23 @@ fn settled(db: &mut Connection, p: &Value) -> Result<Value> {
     } else {
         json!({"assistant_result":result,"unawaited":unawaited})
     };
-    let changed=tx.execute("UPDATE tasks SET status=?,result=?,settled=1 WHERE id=? AND generation=? AND status='running'",params![final_status,serde_json::to_string(&final_result)?,id,generation])?;
+    // The successful worker has exited. Bind this exact file (including its
+    // header) to the native session seen by the verified probe. No valid file
+    // means no continuation, not loss of the worker's observed terminal answer.
+    let mut witness = None;
+    if final_status == "completed" {
+        let key: Option<String> =
+            tx.query_row("SELECT session_key FROM tasks WHERE id=?", [id], |r| {
+                r.get(0)
+            })?;
+        if let (Some(key), Some(native)) = (key, p["verified_native_id"].as_str()) {
+            witness = read(&key)
+                .ok()
+                .filter(|(header, _)| header == native)
+                .map(|(_, sha)| sha);
+        }
+    }
+    let changed=tx.execute("UPDATE tasks SET status=?,result=?,settled=1,completion_sha256=? WHERE id=? AND generation=? AND status='running'",params![final_status,serde_json::to_string(&final_result)?,witness,id,generation])?;
     if changed == 0 {
         return Ok(json!({"action":"stale","worker_id":id,"resume":[]}));
     }

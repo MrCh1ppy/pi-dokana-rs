@@ -69,7 +69,7 @@ fn delegate_checked(
         db,
         "authorized_call",
         &envelope(peer, "delegate", p),
-        &|_| Ok("verified-file".into()),
+        &fixture_history,
     )
 }
 
@@ -81,12 +81,16 @@ fn start(db: &mut Connection, id: &str) -> Value {
     call(db, "start_task", json!({"task_id":id}))
 }
 
+fn fixture_history(_: &str) -> anyhow::Result<(String, String)> {
+    Ok(("native".into(), "verified-file".into()))
+}
 fn settle_after_exit(db: &mut Connection, id: &str, generation: i64) -> Value {
-    call(
+    db_call_with_session_check(
         db,
         "settled",
-        json!({"worker_id":id,"generation":generation,"result":"done","exited":true}),
-    )
+        &json!({"worker_id":id,"generation":generation,"result":"done","exited":true,"verified_native_id":"native"}),
+        &fixture_history,
+    ).unwrap()
 }
 fn started(db: &mut Connection, id: &str, request: &str, owner: Option<&str>) -> i64 {
     add_task(db, id, request, "queued", 0, owner);
@@ -420,7 +424,7 @@ fn session_addressing_serializes_competitors_and_replays_without_preflight() {
         &mut db,
         "authorized_call",
         &envelope(None, "session_status", visible.clone()),
-        &|_| Ok("verified".into()),
+        &fixture_history,
     )
     .unwrap();
     assert_eq!(
@@ -715,6 +719,126 @@ async fn managed_file_validation_does_not_reserve_missing_or_invalid_history() {
             .unwrap(),
         1
     );
+}
+
+#[test]
+fn verified_completion_pins_the_exact_transcript_for_both_selectors() {
+    use crate::{
+        history::{create_private_dir, managed_history, prepare_history},
+        pi_messages::user_message_fixture,
+    };
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().canonicalize().unwrap();
+    let scope = cwd.join("scope");
+    create_private_dir(&scope).unwrap();
+    let mut db = db();
+    let first = frontend("first", "opaque", &["first"]);
+    let receipt = delegate_checked(&mut db, None, first.clone()).unwrap();
+    let key = task_id(&receipt);
+    let (path, _) = prepare_history(&scope, key, &cwd, false, None).unwrap();
+    let time = "2026-12-08T01:02:03.004Z";
+    let header = json!({"type":"session","version":3,"id":"native-a","timestamp":time,"cwd":cwd});
+    let message = |id, parent| json!({"type":"message","id":id,"parentId":parent,"timestamp":time,"message":user_message_fixture()});
+    let older = format!("{header}\n{}\n", message("one", Value::Null));
+    let full = format!("{older}{}\n", message("two", json!("one")));
+    fs::write(&path, &full).unwrap();
+    start(&mut db, key);
+    let read = |key: &str| managed_history(&scope, key, &cwd);
+    let settled =
+        json!({"worker_id":key,"generation":1,"exited":true,"verified_native_id":"native-a"});
+    db_call_with_session_check(&mut db, "settled", &settled, &read).unwrap();
+    let status = envelope(
+        None,
+        "session_status",
+        json!({"anchors":["first"],"session_id":key}),
+    );
+    let mut next = frontend("next", "opaque", &["first"]);
+    for bad in [
+        full.replace("native-a", "native-b"),
+        older,
+        "invalid\n".into(),
+    ] {
+        fs::write(&path, bad).unwrap();
+        assert_eq!(
+            db_call_with_session_check(&mut db, "authorized_call", &status, &read).unwrap()
+                ["can_resume"],
+            false
+        );
+        for selector in ["session_id", "task_id"] {
+            let mut p = next.clone();
+            p[selector] = json!(key);
+            assert!(db_call_with_session_check(
+                &mut db,
+                "authorized_call",
+                &envelope(None, "delegate", p),
+                &read
+            )
+            .is_err());
+        }
+        assert_eq!(
+            rpc(&mut db, None, "delegate", first.clone()).unwrap()["created"],
+            false
+        );
+    }
+    fs::write(&path, &full).unwrap();
+    assert_eq!(
+        db_call_with_session_check(&mut db, "authorized_call", &status, &read).unwrap()
+            ["can_resume"],
+        true
+    );
+    next["session_id"] = json!(key);
+    next["anchors"] = json!(["first", "next"]);
+    let successor = db_call_with_session_check(
+        &mut db,
+        "authorized_call",
+        &envelope(None, "delegate", next),
+        &read,
+    )
+    .unwrap();
+    let id = task_id(&successor);
+    start(&mut db, id);
+    // A different native session at verified exit cannot attest these bytes,
+    // and a later stale callback cannot repair the resulting missing witness.
+    let mut exit = settled;
+    exit["worker_id"] = json!(id);
+    exit["verified_native_id"] = json!("native-b");
+    db_call_with_session_check(&mut db, "settled", &exit, &read).unwrap();
+    exit["verified_native_id"] = json!("native-a");
+    assert_eq!(
+        db_call_with_session_check(&mut db, "settled", &exit, &read).unwrap()["action"],
+        "stale"
+    );
+    init_schema(&mut db).unwrap();
+    let status = envelope(
+        None,
+        "session_status",
+        json!({"anchors":["next"],"session_id":key}),
+    );
+    let info = db_call_with_session_check(&mut db, "authorized_call", &status, &read).unwrap();
+    assert_eq!(info["status"], "completed");
+    assert_eq!(info["can_resume"], false);
+}
+
+#[test]
+fn migration_grandfathers_only_already_completed_rows() {
+    let mut db = db();
+    add_task(&db, "old", "old", "completed", 1, None);
+    add_task(&db, "unfinished", "unfinished", "running", 1, None);
+    db.execute("UPDATE tasks SET anchor='a'", []).unwrap();
+    db.execute("ALTER TABLE tasks DROP COLUMN completion_sha256", [])
+        .unwrap();
+    init_schema(&mut db).unwrap();
+    db.execute(
+        "UPDATE tasks SET status='completed' WHERE id='unfinished'",
+        [],
+    )
+    .unwrap();
+    init_schema(&mut db).unwrap();
+    let p = |id| continuation(frontend("next", "sample", &["a"]), id);
+    assert!(delegate_checked(&mut db, None, p("unfinished")).is_err());
+    assert!(rpc(&mut db, None, "delegate", p("old")).is_err()); // still requires valid managed history
+    assert!(delegate_checked(&mut db, None, p("old")).is_ok());
 }
 
 #[test]

@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::{path::PathBuf, sync::mpsc as std_mpsc};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::{history::history_fingerprint, live::Registry, store::store_call};
+use crate::{history::managed_history, live::Registry, store::store_call};
 
 enum DbOp {
     Call(String, Value, oneshot::Sender<Result<Value, String>>),
@@ -56,7 +56,7 @@ fn run(path: PathBuf, cwd: PathBuf, rx: std_mpsc::Receiver<DbOp>, registry: Regi
             &mut db,
             &method,
             &params,
-            &|key| history_fingerprint(scope, key, &cwd),
+            &|key| managed_history(scope, key, &cwd),
             &registry,
         )
         .map_err(|error| format!("{error:#}"));
@@ -92,6 +92,15 @@ pub(crate) fn init_schema(db: &mut Connection) -> rusqlite::Result<()> {
         "CREATE INDEX IF NOT EXISTS tasks_session ON tasks(session_key)",
         [],
     )?;
+    if !task_columns.iter().any(|c| c == "completion_sha256") {
+        tx.execute("ALTER TABLE tasks ADD COLUMN completion_sha256 TEXT", [])?;
+        // Grandfather only tasks already completed at upgrade. NULL is never a
+        // compatibility bypass for a missing witness on a new completion.
+        tx.execute(
+            "UPDATE tasks SET completion_sha256='legacy' WHERE status='completed'",
+            [],
+        )?;
+    }
     let event_columns = columns(&tx, "PRAGMA table_info(events)")?;
     if !event_columns.iter().any(|c| c == "claimed_by") {
         tx.execute("ALTER TABLE events ADD COLUMN claimed_by TEXT", [])?;
