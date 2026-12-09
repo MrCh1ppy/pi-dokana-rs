@@ -29,7 +29,7 @@ SPECIALISTS = (*READ_ONLY, *WRITABLE)
 THINKING = {"alfred": "medium", **dict.fromkeys(READ_ONLY, "low"),
             **dict.fromkeys(WRITABLE, "high")}
 READ_TOOLS = {"read", "grep", "find", "ls"}
-FRONTEND_TOOLS = {"delegate", "task_status", "cancel", "ls", "find_exact"}
+FRONTEND_TOOLS = {"delegate", "task_status", "cancel", "steer", "follow_up", "ls", "find_exact", "read", "bash"}
 ROLE_TOOLS = {"alfred": {"delegate", "wait"},
               **dict.fromkeys(READ_ONLY, READ_TOOLS), **dict.fromkeys(WRITABLE, READ_TOOLS | {"bash", "edit", "write"})}
 TIMEOUT = 20
@@ -309,7 +309,7 @@ class Pi:
 
 
 @contextmanager
-def launch(binary, reply, extensions, engine=None, *, plugin=False):
+def launch(binary, reply, extensions, engine=None, *, plugin=False, bridge=None):
     def checked_reply(request, port):
         pid = model_pid(port)
         if plugin and pid == child.proc.pid:
@@ -337,6 +337,8 @@ def launch(binary, reply, extensions, engine=None, *, plugin=False):
                "PI_CODING_AGENT_DIR": str(root / "agent"), "PI_CODING_AGENT_SESSION_DIR": str(root / "sessions"),
                "PI_OFFLINE": "1", "JITI_FS_CACHE": "0", "NO_PROXY": "127.0.0.1,localhost"}
         models = [(MODEL, plugin)]
+        if bridge:
+            env['DOKANA_WORKER_EXTENSION'] = str(bridge)
         if engine:
             env["DOKANA_ENGINE"] = str(engine)
             env["DOKANA_PI"] = binary
@@ -554,7 +556,6 @@ def roles(binary, engine):
         "removed": ("delegate", {"role": "jester", "prompt": "removed role"}),
         "missing-role": ("delegate", {"prompt": "forbidden role-less assignment"}),
         "wait": ("wait", {}),
-        "bash": ("bash", {"command": "exit 0"}),
     }
 
     def check_result(last, call_id, *, denied=False):
@@ -681,6 +682,33 @@ def workspace_tools(binary, engine):
             call("ls", error="workspace-relative", path=path)
         for path in ("out-dir", "out-dir/missing", "a/nested-link", "in-dir", "out-file.txt"):
             call("ls", error="symlinks are not followed", path=path)
+        (pi.cwd / "root.txt").write_bytes(b"one\r\ntwo\n")
+        (pi.cwd / "b/文件.txt").write_text("你好\n", encoding="utf-8")
+        assert call("read", path="root.txt") == {"path": "root.txt", "text": "one\r\ntwo\n", "truncated": False}
+        assert call("read", path="./b/文件.txt") == {"path": "b/文件.txt", "text": "你好\n", "truncated": False}
+        assert call("read", path="a/Unique.txt") == {"path": "a/Unique.txt", "text": "", "truncated": False}
+        for path in ("../outside/Outside.txt", "a/../root.txt", str(pi.cwd / "root.txt"),
+                     r"a\Token.txt", "C:/Token.txt", ".", "root.txt/", "a/\0bad"):
+            call("read", error="workspace-relative", path=path)
+        for path in ("out-dir/Outside.txt", "a/nested-link/Outside.txt", "in-dir/Unique.txt", "out-file.txt"):
+            call("read", error="symlinks are not followed", path=path)
+        (pi.cwd / "in-file").symlink_to("root.txt")
+        call("read", error="symlinks are not followed", path="in-file")
+        for path in ("a", "pipe"):
+            call("read", error="not a regular workspace file", path=path)
+        call("read", error="cannot open workspace file", path="a/missing")
+
+        binary_file = pi.cwd / "binary"
+        for data in (b"a\x00b", b"a\xffb", b"a\xe6"):
+            binary_file.write_bytes(data)
+            call("read", error="not UTF-8 text", path="binary")
+        limit = 16 * 1024
+        for data, expected, truncated in ((b"x" * limit, "x" * limit, False),
+                                          (b"x" * (limit - 1) + "界".encode() + b"tail", "x" * (limit - 1), True)):
+            (pi.cwd / "large/prefix").write_bytes(data)
+            assert call("read", path="large/prefix") == {"path": "large/prefix", "text": expected, "truncated": truncated}
+        (pi.cwd / "large/prefix").unlink()
+
         for i in range(101):
             directory = pi.cwd / "large" / str(i)
             directory.mkdir()
@@ -703,8 +731,51 @@ def workspace_tools(binary, engine):
         deep.mkdir(parents=True)
         (deep / "TooDeep.txt").touch()
         call("find_exact", error="partial search (depth limit)", name="TooDeep.txt")
+        call("read", error="path exceeds 64 directory levels", path=(deep / "TooDeep.txt").relative_to(pi.cwd).as_posix())
         assert not list(Path(pi.env["XDG_STATE_HOME"]).glob("dokana/*")), "workspace tools started the engine"
-    print("PASS real frontend workspace tools: whitelist, exact results, no matches, confinement and truncation")
+    print("PASS real frontend workspace tools: whitelist, exact results, bounded UTF-8 reads and confinement")
+
+
+def workspace_bash(binary, engine):
+    def reply(request, pid):
+        messages, users, tools = split_messages(request)
+        assert pid == pi.proc.pid and tools == FRONTEND_TOOLS, (pid, tools)
+        definition = next(t["function"] for t in request["tools"] if t["function"]["name"] == "bash")
+        params = definition["parameters"]
+        assert set(params["properties"]) == {"command", "timeout"}, params
+        assert set(params["required"]) == {"command"}, params
+        if messages[-1]["role"] != "tool":
+            return tool(f"workspace_bash_{len(users)}", "bash", **json.loads(users[-1]))
+        return "workspace bash check complete"
+
+    def call(error=None, **args):
+        start = pi.prompt(json.dumps(args))
+        event = pi.wait("workspace bash", lambda e: e.get("type") == "tool_execution_end" and e.get("toolName") == "bash", start)
+        pi.settled(start)
+        assert event["isError"] == (error is not None), event
+        output = text(event["result"])
+        if error is not None:
+            assert error in output, event
+        else:
+            return output
+
+    with launch(binary, reply, [FRONTEND], engine) as pi:
+        cwd = pi.cwd
+        (cwd / "fixture.txt").write_text("hello\n")
+        before = set(cwd.rglob("*"))
+
+        # Pi 1.8's native bash tool: standard command/timeout input and real shell semantics.
+        assert call(command="printf 'hello'") == "hello"
+        assert call(command="printf '%s:%s' \"$(basename fixture.txt)\" \"$(wc -l < fixture.txt)\"") == "fixture.txt:1"
+        assert call(command="pwd") == f"{cwd}\n"
+        call(error="timed out", command="sleep 5", timeout=0.1)
+        # The removed read-only op form is not part of the native schema.
+        call(error="Validation failed for tool", op="stat", path="fixture.txt")
+        call(error="Validation failed for tool", op="grep_literal", path="fixture.txt", needle="hello")
+        assert set(cwd.rglob("*")) == before, "bash changed workspace entries"
+        assert (cwd / "fixture.txt").read_text() == "hello\n"
+        assert not list(Path(pi.env["XDG_STATE_HOME"]).glob("dokana/*")), "bash started the engine"
+    print("PASS real frontend bash: native command/timeout contract, printf, and no legacy op schema")
 
 
 def result_frames(binary, engine):
@@ -817,6 +888,258 @@ def concurrent(binary, engine):
             a.release.set()
             b.release.set()
     print(f"PASS concurrent real workers ({a_pid} and {b_pid}); B completed while A blocked")
+
+
+def fence_race(binary, engine):
+    from concurrent.futures import ThreadPoolExecutor
+    first, finish_first, second, finish_second = (Event() for _ in range(4))
+    pids = set()
+    job, follow, correction = 'e2e-fence-job', 'delayed follow-up', 'new activation correction'
+    def reply(request, pid):
+        messages, users, tools = split_messages(request)
+        if users[0] != job:
+            return frontend_reply(messages, users, tools)
+        pids.add(pid)
+        if users == [job]:
+            first.set()
+            assert finish_first.wait(TIMEOUT)
+            return 'original done'
+        if users == [job, follow]:
+            second.set()
+            assert finish_second.wait(TIMEOUT)
+            return 'follow-up done'
+        assert users == [job, follow, correction], users
+        return 'e2e-result-fence-confirmed'
+    with launch(binary, reply, [FRONTEND], engine, bridge=HERE/'fence-bridge.ts') as pi:
+        os.mkfifo(pi.cwd/'release-input')
+        task = pi.submit(job)
+        assert first.wait(TIMEOUT)
+        with journal(pi) as db:
+            anchor, = db.execute('SELECT anchor FROM tasks WHERE id=?',(task,)).fetchone()
+        def send(method, message, **kw):
+            with observe(pi) as (rpc, _):
+                return rpc(method, task_id=task, message=message, anchors=[anchor], **kw)
+        assert send('follow_up','handled once')['disposition']=='handled'
+        send('steer','/m1-fixture-command',error='Pi rejected steer: Extension command "/m1-fixture-command" cannot be queued. Use prompt() or execute the command when not streaming.')
+        with ThreadPoolExecutor(1) as pool:
+            delayed=pool.submit(send,'follow_up',follow)
+            until('real Pi input handler entered',lambda:True if (pi.cwd/'input-started').exists() else None, pi.diagnostics)
+            finish_first.set()
+            until('Rust reached first fence',lambda:True if (pi.cwd/'sealed-1').exists() else None, pi.diagnostics)
+            assert not delayed.done() and not (pi.cwd/'ack-1').exists()
+            send('steer','must not be forwarded',error='message not sent: worker is not accepting messages (starting, settling or exited)')
+            with os.fdopen(os.open(pi.cwd/'release-input',os.O_WRONLY|os.O_NONBLOCK),'w') as fifo:
+                fifo.write('release')
+            assert delayed.result()['disposition']=='queued'
+        assert second.wait(TIMEOUT) and (pi.cwd/'ack-1').exists()
+        assert send('steer',correction)['disposition']=='queued'
+        finish_second.set()
+        pi.delivery('e2e-result-fence-confirmed',task)
+        assert (pi.cwd/'ack-2').exists() and len(pids)==1
+        assert [text(m) for m in saved_messages(node_path(pi,task)) if m['role']=='user']==[job,follow,correction]
+        with journal(pi) as db:
+            assert db.execute('SELECT status FROM events WHERE task_id=?',(task,)).fetchall()==[('completed',)]
+    print('PASS in-flight Pi input held across BeforeIdle, sealed gate, distinct reopened activation and final fence')
+
+
+def lost_receipt(binary, engine):
+    # Drop the engine socket after reading the message. Test the real tool/client
+    # path, not just the supervisor's separate Pi-response timeout.
+    from socketserver import ThreadingUnixStreamServer, StreamRequestHandler
+    seen = []
+    class DropReply(StreamRequestHandler):
+        def handle(self):
+            for line in self.rfile:
+                req = json.loads(line)
+                method = req['method']
+                if method in ('steer', 'follow_up'):
+                    seen.append(method)
+                    return
+                result = {'hello': {'ok': True}, 'delegate': {'task_id': 'live-task'}, 'poll': {'empty': True}}[method]
+                self.wfile.write((json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result})+'\n').encode())
+    def reply(request, pid):
+        messages, users, tools = split_messages(request)
+        if users[-1] in ('steer', 'follow_up') and messages[-1]['role'] != 'tool':
+            return tool('lost_'+users[-1], users[-1], task_id='live-task', message='do not replay')
+        return frontend_reply(messages, users, tools)
+    with tempfile.TemporaryDirectory(prefix='dk-lost-', dir='/tmp') as d:
+        sock = str(Path(d)/'engine.sock')
+        executable = Path(d)/'discover'
+        executable.write_text('#!/bin/sh\necho \'%s\'\n' % json.dumps({'socket':sock,'token':'test'}))
+        executable.chmod(0o700)
+        with ThreadingUnixStreamServer(sock, DropReply) as server:
+            server.daemon_threads = True
+            thread = Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                with launch(binary, reply, [FRONTEND], executable) as pi:
+                    assert pi.submit('e2e-job-lost') == 'live-task'
+                    for name in ('steer', 'follow_up'):
+                        start = pi.prompt(name)
+                        event = pi.wait(name, lambda e: e.get('type') == 'tool_execution_end' and e.get('toolName') == name, start)
+                        assert event['isError'] and 'delivery status unknown; do not retry' in text(event['result']), event
+                        pi.settled(start)
+                    assert seen == ['steer','follow_up'], seen
+            finally:
+                server.shutdown()
+                thread.join()
+    print('PASS lost frontend receipts are unknown, with one socket write and no replay per tool')
+
+
+def steer_follow_up(binary, engine):
+    jobs = {"one": "e2e-job-message-one", "two": "e2e-job-message-two"}
+    steer = {"one": "e2e-steer: prefer the narrow file", "two": "e2e-steer: keep the second check"}
+    follow = {"one": "e2e-follow-up: include the final check", "two": "e2e-follow-up: report both checks"}
+    initial = {"one": "e2e-initial-result-one", "two": "e2e-initial-result-two"}
+    steered = {"one": "e2e-steered-result-one", "two": "e2e-steered-result-two"}
+    marker = {"one": "e2e-result-message-one", "two": "e2e-result-message-two"}
+    gates = {key: Event() for key in jobs}
+    requests = {key: [] for key in jobs}
+    worker_pids = {key: set() for key in jobs}
+    tasks = {}
+
+    def worker_reply(key, users, pid, messages):
+        assert users[0] == jobs[key], users
+        requests[key].append(users[:])
+        worker_pids[key].add(pid)
+        if key == "one":
+            if len(requests[key]) == 1:
+                return tool("active_command", "bash", command="touch command-started; read -r line < release-command && echo command-finished", timeout=30)
+            if len(requests[key]) == 2:
+                assert users == [jobs[key], steer[key]], users
+                assert any(m['role'] == 'tool' and 'command-finished' in text(m) for m in messages), messages
+                return tool("changed_action", "read", path="narrow.txt")
+            if len(requests[key]) == 3:
+                assert users == [jobs[key], steer[key]] and "narrow evidence" in text(messages[-1]), messages
+                return steered[key]
+            assert users == [jobs[key], steer[key], follow[key]] and any(text(m) == steered[key] for m in messages), messages
+            return marker[key]
+        if len(requests[key]) == 1:
+            assert users == [jobs[key]], users
+            assert gates[key].wait(2 * TIMEOUT), f"worker {key} was not released"
+            return initial[key]
+        if len(requests[key]) == 2:
+            assert users == [jobs[key], steer[key]], users
+            return steered[key]
+        assert users == [jobs[key], steer[key], follow[key]], users
+        return marker[key]
+
+    def reply(request, pid):
+        messages, users, tools = split_messages(request)
+        if users[0] in jobs.values():
+            key = next(key for key, job in jobs.items() if job == users[0])
+            return worker_reply(key, users, pid, messages)
+        latest = users[-1]
+        if messages[-1]["role"] != "tool":
+            for key in jobs:
+                if latest.startswith(f"e2e-message-{key}-steer "):
+                    return tool(f"message_{key}_steer", "steer", task_id=latest.split()[1], message=steer[key])
+                if latest.startswith(f"e2e-message-{key}-follow "):
+                    return tool(f"message_{key}_follow", "follow_up", task_id=latest.split()[1], message=follow[key])
+        return frontend_reply(messages, users, tools)
+
+    with launch(binary, reply, [FRONTEND], engine) as pi:
+        def invoke(key, name, task_id, *, error=None):
+            start = pi.prompt(f"e2e-message-{key}-{'steer' if name == 'steer' else 'follow'} {task_id}")
+            event = pi.wait(name, lambda e: e.get("type") == "tool_execution_end" and e.get("toolName") == name,
+                            start)
+            pi.settled(start)
+            if error is not None:
+                assert event["isError"] and error in text(event["result"]), event
+                return
+            assert not event["isError"], event
+            details = event["result"]["details"]
+            assert json.loads(text(event["result"])) == details, event
+            assert set(details) == {"task_id", "rpc_id", "disposition"}, details
+            assert details["task_id"] == task_id and details["disposition"] == "queued", details
+            assert isinstance(details["rpc_id"], str) and details["rpc_id"].startswith("dokana-input-"), details
+            return details
+
+        def deliver_through_engine(kind, task_id, message, anchor):
+            with observe(pi) as (rpc, _):
+                return rpc(kind, task_id=task_id, message=message, request_id=f"m1-concurrent-{kind}",
+                           anchors=[anchor])
+
+        # A frontend Alfred tool call reaches the running worker and returns only after Pi accepts it.
+        os.mkfifo(pi.cwd / 'release-command')
+        (pi.cwd / 'narrow.txt').write_text('narrow evidence')
+        tasks["one"] = pi.submit(jobs["one"], role='low-worker')
+        until('worker running real bash tool', lambda: True if (pi.cwd / 'command-started').exists() else None, pi.diagnostics)
+        first_steer = invoke("one", "steer", tasks["one"])
+        first_follow = invoke("one", "follow_up", tasks["one"])
+        assert first_steer["rpc_id"] != first_follow["rpc_id"], (first_steer, first_follow)
+        start = len(pi.events)
+        # Nonblocking open also proves steer did not stop the command holding the read end.
+        with os.fdopen(os.open(pi.cwd / 'release-command', os.O_NONBLOCK | os.O_WRONLY), 'w') as fifo:
+            fifo.write('finish\n')
+        delivery = pi.delivery(marker["one"], tasks["one"], start)
+        assert delivery["message"]["details"]["status"] == "completed", delivery
+        pi.assistant("e2e foreground consumed result", start)
+        pi.settled(start)
+        assert requests["one"] == [[jobs["one"]], [jobs["one"], steer["one"]], [jobs["one"], steer["one"]],
+                                   [jobs["one"], steer["one"], follow["one"]]], requests["one"]
+        assert len(worker_pids["one"]) == 1 and pi.proc.pid not in worker_pids["one"], worker_pids["one"]
+        saved = saved_messages(node_path(pi, tasks["one"]))
+        assert [text(m) for m in saved if m["role"] == "user"] == [jobs["one"], steer["one"], follow["one"]]
+        assert [text(m) for m in saved if m["role"] == "assistant"] == ['', '', steered["one"], marker["one"]]
+
+        # Two concurrent frontend RPC deliveries correlate to their own requests and are each written once.
+        tasks["two"] = pi.submit(jobs["two"])
+        until("second worker on model socket", lambda: requests["two"] or None, pi.diagnostics)
+        with journal(pi) as db:
+            anchor = db.execute("SELECT anchor FROM tasks WHERE id=?", (tasks["two"],)).fetchone()[0]
+        with observe(pi, worker=next(iter(worker_pids["two"]))) as (rpc, _):
+            rpc("steer", task_id=tasks["two"], message="worker cannot target itself", request_id="m1-worker-self",
+                error="message not sent: method not authorized for this connection or generation")
+        results, failures = {}, []
+
+        def concurrent(kind):
+            try:
+                results[kind] = deliver_through_engine(kind, tasks["two"], steer["two"] if kind == "steer" else follow["two"], anchor)
+            except BaseException as exc:
+                failures.append(f"{kind}: {exc}")
+
+        threads = [Thread(target=concurrent, args=(kind,)) for kind in ("follow_up", "steer")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert not failures, failures
+        assert set(results) == {"steer", "follow_up"}, results
+        assert len({results["steer"]["rpc_id"], results["follow_up"]["rpc_id"]}) == 2, results
+        for kind, result in results.items():
+            assert set(result) == {"task_id", "rpc_id", "disposition"}, result
+            assert result["task_id"] == tasks["two"] and result["disposition"] == "queued", result
+        start = len(pi.events)
+        gates["two"].set()
+        delivery = pi.delivery(marker["two"], tasks["two"], start)
+        assert delivery["message"]["details"]["status"] == "completed", delivery
+        pi.assistant("e2e foreground consumed result", start)
+        pi.settled(start)
+        assert requests["two"] == [[jobs["two"]], [jobs["two"], steer["two"]],
+                                   [jobs["two"], steer["two"], follow["two"]]], requests["two"]
+        assert len(worker_pids["two"]) == 1 and pi.proc.pid not in worker_pids["two"], worker_pids["two"]
+        saved = saved_messages(node_path(pi, tasks["two"]))
+        assert [text(m) for m in saved if m["role"] == "user"] == [jobs["two"], steer["two"], follow["two"]]
+        assert [text(m) for m in saved if m["role"] == "assistant"] == [initial["two"], steered["two"], marker["two"]]
+
+        with observe(pi) as (rpc, _):
+            until("message results acknowledged", lambda: True if rpc("poll") == {"empty": True} else None,
+                  pi.diagnostics)
+            rpc("steer", task_id=tasks["two"], message="must not cross branches", request_id="m1-branch",
+                anchors=[], error="message not sent: task is not on this branch")
+            rpc("steer", task_id=tasks["two"], message="   ", request_id="m1-blank", anchors=[anchor],
+                error="message not sent: message required")
+            rpc("follow_up", task_id=tasks["two"], message="too late", request_id="m1-completed", anchors=[anchor],
+                error="message not sent: target task is completed, not running")
+            rpc("steer", task_id="0" * 64, message="missing", request_id="m1-missing", anchors=[anchor],
+                error="message not sent: target task not found")
+        invoke("two", "follow_up", tasks["two"], error="Dokana: message not sent: target task is completed, not running")
+        with journal(pi) as db:
+            assert db.execute("SELECT status FROM tasks WHERE id IN (?,?)", (tasks["one"], tasks["two"])).fetchall() == [
+                ("completed",), ("completed",)
+            ]
+    print("PASS frontend steer/follow_up: queued once in order, per-request correlation, completion and branch permissions")
 
 
 def hot_wait(binary, engine):
@@ -1068,8 +1391,11 @@ def branch(binary, engine):
                 assert not event["isError"] and event["result"]["details"] == expected, event
                 assert json.loads(text(event["result"])) == expected, event
                 print(f"task_status frontend {args or 'list'}: {expected}")
-            for name in ("task_status", "cancel"):
-                event = branch_tool(name, task_id=owner_id)
+            for name in ("task_status", "cancel", "steer", "follow_up"):
+                args = {"task_id": owner_id}
+                if name in ("steer", "follow_up"):
+                    args["message"] = "must not reach the sibling branch"
+                event = branch_tool(name, **args)
                 assert event["isError"] and "task is not on this branch" in text(event["result"]), event
                 print(f"{name} frontend sibling denial: {text(event['result'])}")
             with observe(pi) as (rpc, _):
@@ -1474,9 +1800,9 @@ def plugin(binary, engine):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    scenarios = {"plugin": plugin, "roles": roles, "concurrent": concurrent, "hot-wait": hot_wait, "two-child-wait": two_child_wait, "branch": branch,
-                 "history": history,
-                 "workspace-tools": workspace_tools, "result-frames": result_frames,
+    scenarios = {"plugin": plugin, "roles": roles, "steer-follow-up": steer_follow_up, "lost-receipt": lost_receipt, "fence-race": fence_race, "concurrent": concurrent,
+                 "hot-wait": hot_wait, "two-child-wait": two_child_wait, "branch": branch, "history": history,
+                 "workspace-tools": workspace_tools, "workspace-bash": workspace_bash, "result-frames": result_frames,
                  "cancel": cancel, "recovery": recovery}
     parser.add_argument("scenario", choices=["smoke", *scenarios, "all"])
     parser.add_argument("--pi", default=os.environ.get("PI_CLI", "pi"))

@@ -1,10 +1,16 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
+static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
 };
+use tokio::{net::unix::OwnedWriteHalf, sync::Mutex};
 
 use crate::{
     db_actor::Db,
@@ -26,7 +32,12 @@ pub(crate) async fn client(
     token: &str,
     workers: &Supervisor,
 ) -> Result<()> {
-    let (r, mut w) = stream.into_split();
+    let connection = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
+    // Dropping the sender on any reader exit invalidates a bound lifecycle
+    // stream, including callbacks whose socket reply may have been lost.
+    let (_lease, disconnect) = tokio::sync::watch::channel(());
+    let (r, w) = stream.into_split();
+    let w = Arc::new(Mutex::new(w));
     let mut lines = BufReader::new(r).lines();
     let mut authorized = false;
     let mut kind: Option<String> = None;
@@ -86,6 +97,72 @@ pub(crate) async fn client(
                 call["worker_id"] = json!(id);
                 call["generation"] = json!(generation);
             }
+            if matches!(req.method.as_str(), "input_open" | "input_fence") {
+                // Private bridge handshake, never accept a caller-selected target.
+                let result = match &identity {
+                    Some((id, generation)) => {
+                        match serde_json::from_value(call["params"].clone()) {
+                            Ok(boundary) => workers
+                                .input_boundary(
+                                    id,
+                                    *generation,
+                                    req.method == "input_open",
+                                    boundary,
+                                    connection,
+                                    disconnect.clone(),
+                                )
+                                .await
+                                .map_err(|e| e.to_string()),
+                            Err(e) => Err(format!("invalid lifecycle notification: {e}")),
+                        }
+                    }
+                    None => Err("input boundary requires worker credentials".into()),
+                };
+                match result {
+                    Ok(rx) => {
+                        let w = w.clone();
+                        tokio::spawn(async move {
+                            let r = tokio::time::timeout(crate::live::DEADLINE * 2, rx)
+                                .await
+                                .map_err(|_| {
+                                    "worker lifecycle acknowledgement timed out".to_string()
+                                })
+                                .and_then(|r| {
+                                    r.map_err(|_| "worker exited before boundary".to_string())
+                                })
+                                .and_then(|r| {
+                                    r.map(|activation| match activation {
+                                        Some(id) => json!({"ok":true,"activation":id}),
+                                        None => json!({"ok":true}),
+                                    })
+                                    .map_err(|e| e.to_string())
+                                });
+                            let _ = write_reply(&w, req.id, r).await;
+                        });
+                    }
+                    Err(e) => write_reply(&w, req.id, Err(e)).await?,
+                }
+                continue;
+            }
+            if matches!(req.method.as_str(), "steer" | "follow_up") {
+                // Do not block the connection reader behind a Pi receipt; a later
+                // request (including cancel) can finish first on the same socket.
+                match workers.live.submit(db, call).await {
+                    Ok(receipt) => {
+                        let w = w.clone();
+                        tokio::spawn(async move {
+                            let result = receipt
+                                .wait()
+                                .await
+                                .map(|r| json!(r))
+                                .map_err(|e| e.to_string());
+                            let _ = write_reply(&w, req.id, result).await;
+                        });
+                    }
+                    Err(e) => write_reply(&w, req.id, Err(e.to_string())).await?,
+                }
+                continue;
+            }
             let mut result = db
                 .call("authorized_call", call)
                 .await
@@ -100,19 +177,28 @@ pub(crate) async fn client(
                             }
                         }
                     }
-                    "settled" | "cancel" => workers.dispatch(value).await,
+                    "cancel" => workers.dispatch(value).await,
                     _ => {}
                 }
             }
             result
         };
-        let response = match result {
-            Ok(v) => json!({"jsonrpc":"2.0","id":req.id,"result":v}),
-            Err(e) => json!({"jsonrpc":"2.0","id":req.id,"error":{"code":-32000,"message":e}}),
-        };
-        w.write_all(serde_json::to_string(&response)?.as_bytes())
-            .await?;
-        w.write_all(b"\n").await?;
+        write_reply(&w, req.id, result).await?;
     }
+    Ok(())
+}
+
+async fn write_reply(
+    w: &Mutex<OwnedWriteHalf>,
+    id: Value,
+    result: Result<Value, String>,
+) -> Result<()> {
+    let response = match result {
+        Ok(v) => json!({"jsonrpc":"2.0","id":id,"result":v}),
+        Err(e) => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":e}}),
+    };
+    let mut frame = serde_json::to_vec(&response)?;
+    frame.push(b'\n');
+    w.lock().await.write_all(&frame).await?;
     Ok(())
 }

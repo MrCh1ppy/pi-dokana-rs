@@ -1,4 +1,5 @@
-use anyhow::{anyhow, bail, ensure, Result};
+use crate::pi_rpc::{Command, Correlator, Record, Reply, StateSnapshot};
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::path::Path;
 use tokio::{
@@ -11,38 +12,29 @@ use crate::pi_messages::is_assistant_message;
 pub(crate) async fn worker_state(
     input: &mut ChildStdin,
     output: &mut Lines<BufReader<ChildStdout>>,
-) -> Result<Value> {
-    input
-        .write_all(b"{\"id\":\"dokana-startup\",\"type\":\"get_state\"}\n")
-        .await?;
+) -> Result<StateSnapshot> {
+    let (ticket, frame) = Command::State.frame()?;
+    let mut rpc = Correlator::default();
+    rpc.track(ticket, ());
+    input.write_all(&frame).await?;
+    let mut messages = Messages::default();
     while let Some(line) = output.next_line().await? {
-        let Ok(reply) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if reply["type"] == "response" && reply["id"] == "dokana-startup" {
-            ensure!(
-                reply["success"] == true,
-                "Pi rejected startup get_state: {}",
-                reply["error"]
-            );
-            return Ok(reply["data"].clone());
+        if let Record::Response(_, (), Reply::State(state)) = rpc.decode(&line, &mut messages)? {
+            return Ok(state);
         }
     }
     bail!("Pi exited before confirming startup configuration");
 }
 
 pub(crate) fn verify_startup(
-    state: &Value,
+    state: &StateSnapshot,
     wanted_model: &str,
     wanted_thinking: &str,
     path: &Path,
     expected_session_id: Option<&str>,
 ) -> Result<()> {
-    let model = state["model"]["provider"]
-        .as_str()
-        .zip(state["model"]["id"].as_str())
-        .map(|(provider, id)| format!("{provider}/{id}"));
-    let thinking = state["thinkingLevel"].as_str();
+    let model = &state.model;
+    let thinking = state.thinking.as_deref();
     ensure!(
         model.as_deref() == Some(wanted_model) && thinking == Some(wanted_thinking),
         "Pi selected model={} thinking={}; expected model={wanted_model} thinking={wanted_thinking}",
@@ -50,12 +42,12 @@ pub(crate) fn verify_startup(
         thinking.unwrap_or("<missing>"),
     );
     ensure!(
-        state["sessionFile"].as_str().map(Path::new) == Some(path),
+        Path::new(&state.session.file) == path,
         "Pi did not open the requested session path"
     );
     if let Some(id) = expected_session_id {
         ensure!(
-            state["sessionId"].as_str() == Some(id),
+            state.session.id == id,
             "Pi did not restore the existing session"
         );
     }
@@ -64,67 +56,93 @@ pub(crate) fn verify_startup(
 
 #[derive(Default)]
 pub(crate) struct Messages {
-    sequence: u64,
-    prompt_id: Option<String>,
     last_assistant: Option<Value>,
 }
 
-pub(crate) enum Event<'a> {
-    Settled {
-        message: Option<&'a Value>,
-        aborted: bool,
-    },
+pub(crate) struct Settlement {
+    message: Option<Value>,
+    aborted: bool,
+}
+impl Settlement {
+    pub fn result(
+        self,
+        task_id: &str,
+        generation: i64,
+        pid: Option<u32>,
+        stderr: &[String],
+    ) -> (String, Value) {
+        pi_result(
+            self.message.as_ref(),
+            self.aborted,
+            task_id,
+            generation,
+            pid,
+            stderr,
+        )
+    }
+}
+pub(crate) enum Event {
+    Settled(Settlement),
+    CompactionStarted,
+    CompactionEnded,
+    AgentStarted,
     Other,
 }
 
 impl Messages {
-    pub(crate) async fn prompt(&mut self, input: &mut ChildStdin, message: String) -> Result<()> {
-        self.last_assistant = None;
-        self.sequence += 1;
-        let request_id = format!("dokana-prompt-{}", self.sequence);
-        self.prompt_id = Some(request_id.clone());
-        let frame = json!({"id":request_id,"type":"prompt","message":message});
-        input
-            .write_all(serde_json::to_string(&frame)?.as_bytes())
-            .await?;
-        input.write_all(b"\n").await?;
-        input.flush().await?;
-        Ok(())
-    }
-
-    pub(crate) fn receive(&mut self, line: &str) -> Result<Event<'_>> {
-        let Ok(event) = serde_json::from_str::<Value>(line) else {
-            return Ok(Event::Other);
-        };
+    pub(crate) fn receive(&mut self, event: &Value) -> Result<Event> {
         match event["type"].as_str() {
-            Some("response") if self.prompt_id.as_deref() == event["id"].as_str() => {
-                self.prompt_id = None;
-                if event["success"] != true {
-                    return Err(anyhow!(
-                        "Pi rejected prompt command: {}",
-                        safe_error(event["error"].as_str().unwrap_or("unknown RPC error"))
-                    ));
-                }
-                if event["data"]["disposition"] != "started" {
-                    return Err(anyhow!(
-                        "Pi prompt was not started (disposition {})",
-                        event["data"]["disposition"].as_str().unwrap_or("missing")
-                    ));
-                }
+            Some("agent_start") => {
+                self.last_assistant = None;
+                return Ok(Event::AgentStarted);
             }
-            Some("message_end") if is_assistant_message(&event["message"]) => {
-                self.last_assistant = Some(event["message"].clone());
+            Some("message_end") => {
+                self.last_assistant =
+                    is_assistant_message(&event["message"]).then(|| event["message"].clone());
+            }
+            Some("message_start" | "turn_start") => self.last_assistant = None,
+            Some("compaction_start" | "compaction_end") => {
+                ensure!(
+                    matches!(
+                        event["reason"].as_str(),
+                        Some("manual" | "overflow" | "threshold")
+                    ),
+                    "invalid Pi compaction reason"
+                );
+                return Ok(if event["type"] == "compaction_start" {
+                    Event::CompactionStarted
+                } else {
+                    Event::CompactionEnded
+                });
             }
             Some("agent_settled") => {
-                return Ok(Event::Settled {
-                    message: self.last_assistant.as_ref(),
-                    aborted: event["aborted"] == true,
-                });
+                return Ok(Event::Settled(Settlement {
+                    message: self.last_assistant.clone(),
+                    aborted: event["aborted"]
+                        .as_bool()
+                        .context("missing settled aborted flag")?,
+                }));
             }
             _ => {}
         }
         Ok(Event::Other)
     }
+}
+
+/// Once stdin has closed we cannot reconcile a newly started run. Never
+/// publish the earlier candidate if a nonconforming runtime starts one anyway.
+pub(crate) fn check_shutdown(line: &str) -> Result<()> {
+    let Ok(event) = serde_json::from_str::<Value>(line) else {
+        return Ok(());
+    };
+    ensure!(
+        !matches!(
+            event["type"].as_str(),
+            Some("agent_start" | "turn_start" | "message_start" | "message_end")
+        ),
+        "Pi resumed after final idle probe"
+    );
+    Ok(())
 }
 
 pub(crate) fn safe_error(value: &str) -> String {
@@ -256,11 +274,18 @@ mod tests {
         let state = |id, thinking, session| {
             json!({
                 "model":{"provider":"provider","id":id},"thinkingLevel":thinking,
-                "sessionFile":path,"sessionId":session,
+                "sessionFile":path,"sessionId":session,"isStreaming":false,"isCompacting":false,"pendingMessageCount":0,
             })
         };
-        let verify =
-            |state| verify_startup(&state, "provider/exact", "max", path, Some("previous"));
+        let verify = |state| {
+            verify_startup(
+                &StateSnapshot::decode(&state).unwrap(),
+                "provider/exact",
+                "max",
+                path,
+                Some("previous"),
+            )
+        };
         assert!(verify(state("exact", "max", "previous")).is_ok());
         assert!(verify(state("exact", "high", "previous")).is_err());
         assert!(verify(state("other", "max", "previous")).is_err());

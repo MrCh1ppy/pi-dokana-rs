@@ -19,7 +19,7 @@ Rust 测试涵盖幂等委派、工作进程等待与恢复之间的竞态、单
 
 | 层级 | 角色 ID | 职责 | 可用工具 |
 | --- | --- | --- | --- |
-| 前台 | `alfred` | 用户对话、需求澄清、工程协调及整合结果 | `delegate`（仅下列六个专员）、`task_status`、`cancel`、`ls`、`find_exact` |
+| 前台 | `alfred` | 用户对话、需求澄清、工程协调及整合结果 | `delegate`（仅下列六个专员）、`task_status`、`steer`、`follow_up`、`cancel`、`ls`、`find_exact`、`read`、`bash`（默认只读） |
 | 专员 | `explorer` | 查找已有证据、文件和符号 | `read`、`grep`、`find`、`ls` |
 | 专员 | `oracle` | 分析复杂问题、根因、架构与取舍 | `read`、`grep`、`find`、`ls` |
 | 专员 | `low-worker` | 简单、低风险的局部实现或检查 | 四个只读工具，加 `bash`、`edit`、`write` |
@@ -27,7 +27,7 @@ Rust 测试涵盖幂等委派、工作进程等待与恢复之间的竞态、单
 | 专员 | `deep-worker` | 复杂实现和诊断，如跨模块、并发或持久化问题 | 四个只读工具，加 `bash`、`edit`、`write` |
 | 专员 | `frontend-worker` | 视觉、交互、响应式设计及前端实现 | 四个只读工具，加 `bash`、`edit`、`write` |
 
-表中列的是模型可调用的工具，不是底层 RPC 方法。前台 Alfred 可用 `ls` 列出工作区目录项，用 `find_exact` 按区分大小写的完整文件名查找文件，但不读取文件内容、执行命令或修改工作区。两个工具不跟随符号链接，结果截断时会注明；详见 [Pi 扩展说明](extensions/README.md)。Pi 的手动 `!` 命令仍由用户控制，不是 Alfred 的工具。扩展校验委派目标，并按角色注册或启用工具；引擎只执行通用的连接类型、任务归属与代次检查，不校验业务角色路由。按下文方式启动时，Pi 使用 `--no-approve`，不逐次弹出工具审批；委派给 `deep-worker` 也无需单独审批。这不扩大用户授权：只读任务不得修改状态，允许使用 `bash` 也不意味着可以超出任务范围。这些限制不是操作系统沙箱。
+表中列的是模型可调用的工具，不是底层 RPC 方法。前台 Alfred 可用 `ls` 列出工作区目录项，用 `find_exact` 按区分大小写的完整文件名查找文件，用 `read({path})` 读取工作区相对路径所指向的单个 UTF-8 文本文件（最多前 16 KiB），并用 `bash({command, timeout?})` 执行 Shell 命令。`ls`、`find_exact`、`read` 不跟随工作区内的符号链接，结果截断时会注明；`bash` 是 Pi 1.8 的原生 Shell 工具，支持标准 `command` 和可选 `timeout` 参数。提示词要求 Alfred 默认保持只读：写入必须有用户明确授权和具体计划，陌生项目先由 Explorer 了解结构，需要扩大范围时先停下做只读调查，超出授权时先向用户确认。详见 [Pi 扩展说明](extensions/README.md)。Pi 的手动 `!` 命令仍由用户控制，不是 Alfred 的工具。扩展校验委派目标，并按角色注册或启用工具；引擎只执行通用的连接类型、任务归属与代次检查，不校验业务角色路由。按下文方式启动时，Pi 使用 `--no-approve`，不逐次弹出工具审批；委派给 `deep-worker` 也无需单独审批。这不扩大用户授权：只读任务不得修改状态，允许使用 `bash` 也不意味着可以超出任务范围。这些限制不是操作系统沙箱。
 
 每个角色的系统提示词存放在 [`prompts/`](prompts/) 的 `<角色 ID>.md` 中。扩展在会话启动时从自身目录的上一级读取对应文件；部署时请保留 `extensions/` 与 `prompts/` 的相对位置。提示词缺失或为空时，角色会话启动失败。
 
@@ -73,6 +73,12 @@ DOKANA_ENGINE="$PWD/target/debug/dokana-engine" \
 底层 RPC 的 `delegate` 接收 `request_id`、`spec: {identity, model, thinking}`、`prompt` 和可选的 `task_id`，不接收业务 `role` 作为委派目标。`identity` 对 Rust 是不透明标识。前端委派还须提供 `anchor` 和 `anchors`，均由扩展根据 Pi 历史生成，不由模型提供。
 
 前端还通过 RPC 调用 `task_status`、`cancel`、`poll` 和 `ack`。不传 `task_id` 时，前台的 `task_status` 返回 `{running_count,pending_events,tasks:[{task_id,status,...}]}`，只列出锚点位于当前 Pi 分支上的顶层任务；传入 `task_id` 时也只能查询当前分支可见的任务。工作进程凭据与连接绑定，工作进程的 RPC 状态查询仅限其直接子任务，不代表模型有状态查询工具。状态查询不包含结果、锚点或代次；结果通过 `poll` 或 `wait` 交付。
+
+## 向运行中的专员发消息
+
+Alfred 的 `steer({task_id,message})` 用于修正当前工作：Pi 在本轮工具调用结束后、下一次模型推理前交付；它不会中断正在执行的命令或撤销副作用。`follow_up({task_id,message})` 用于在当前工作完成、没有工具调用或转向消息待处理时追加指示。两者都只针对当前分支上属于该委派方的活动任务，通过原 Pi 工作进程的 RPC 发送，不改变任务 ID、会话、进程或用户授权范围。
+
+回执 `{task_id,rpc_id,disposition}` 表示 Pi 已入队（`queued`）或输入处理器已处理（`handled`），**不表示模型已读、已执行或已完成**。最终结果仍通过原终态事件交付。引擎拒绝不可见、非活动、等待中和终态任务；Pi 显式拒绝时返回原因。`message not sent` 表示确定未发送；写入后超时或断连则是 `delivery status unknown`，**不要重试**，以免重复执行。不会自动唤醒、续接或重新委派；正常完成后如需继续，请走下述 `delegate` 续接流程。
 
 ## 委派与会话续接
 

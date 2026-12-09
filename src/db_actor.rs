@@ -4,21 +4,26 @@ use serde_json::Value;
 use std::{path::PathBuf, sync::mpsc as std_mpsc};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::{history::history_fingerprint, store::db_call_with_session_check};
+use crate::{history::history_fingerprint, live::Registry, store::store_call};
 
 enum DbOp {
     Call(String, Value, oneshot::Sender<Result<Value, String>>),
 }
 
 #[derive(Clone)]
-pub(crate) struct Db(mpsc::Sender<DbOp>);
+pub(crate) struct Db {
+    rpc: mpsc::Sender<DbOp>,
+    pub live: Registry,
+}
 
 impl Db {
     pub(crate) fn start(path: PathBuf, cwd: PathBuf) -> Self {
         // One blocking SQLite actor; Tokio connections hand it serialized operations.
         let (tx, mut rx) = mpsc::channel(256);
         let (stdtx, stdrx) = std_mpsc::channel();
-        std::thread::spawn(move || run(path, cwd, stdrx));
+        let registry = Registry::default();
+        let gates = registry.clone();
+        std::thread::spawn(move || run(path, cwd, stdrx, gates));
         tokio::spawn(async move {
             while let Some(op) = rx.recv().await {
                 if stdtx.send(op).is_err() {
@@ -26,25 +31,34 @@ impl Db {
                 }
             }
         });
-        Self(tx)
+        Self {
+            rpc: tx,
+            live: registry,
+        }
     }
 
     pub(crate) async fn call(&self, method: &str, params: Value) -> Result<Value> {
         let (send, recv) = oneshot::channel();
-        self.0.send(DbOp::Call(method.into(), params, send)).await?;
+        self.rpc
+            .send(DbOp::Call(method.into(), params, send))
+            .await?;
         recv.await?.map_err(anyhow::Error::msg)
     }
 }
 
-fn run(path: PathBuf, cwd: PathBuf, rx: std_mpsc::Receiver<DbOp>) {
+fn run(path: PathBuf, cwd: PathBuf, rx: std_mpsc::Receiver<DbOp>, registry: Registry) {
     let mut db = Connection::open(&path).expect("open journal");
     db.pragma_update(None, "journal_mode", "WAL").expect("WAL");
     init_schema(&mut db).expect("schema");
     let scope = path.parent().expect("journal has a scope directory");
     while let Ok(DbOp::Call(method, params, reply)) = rx.recv() {
-        let result = db_call_with_session_check(&mut db, &method, &params, &|key| {
-            history_fingerprint(scope, key, &cwd)
-        })
+        let result = store_call(
+            &mut db,
+            &method,
+            &params,
+            &|key| history_fingerprint(scope, key, &cwd),
+            &|id| registry.revoke(id),
+        )
         .map_err(|error| format!("{error:#}"));
         let _ = reply.send(result);
     }

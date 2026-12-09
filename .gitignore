@@ -1,4 +1,5 @@
 /target
+/.pi-dokana/
 *.sqlite*
 *.sock
 __pycache__/

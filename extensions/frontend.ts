@@ -1,11 +1,13 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createBashToolDefinition, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerFrontendTasks } from "./frontend-tasks.ts";
 import { lockRole } from "./shared.ts";
 import { registerWorkspaceTools } from "./workspace-tools.ts";
 
 export default function (pi: ExtensionAPI) {
   registerWorkspaceTools(pi);
-  lockRole(pi, ["delegate", "task_status", "cancel", "ls", "find_exact"], "alfred", async (ctx) => {
+  // Pi starts with --no-builtin-tools, so register the native shell tool explicitly.
+  pi.registerTool(createBashToolDefinition(process.cwd()));
+  lockRole(pi, ["delegate", "task_status", "cancel", "steer", "follow_up", "ls", "find_exact", "read", "bash"], "alfred", async (ctx) => {
     tasks.close();
     try {
       // Load inside session_start so missing/broken model code cannot disable the extension itself.
@@ -16,5 +18,5 @@ export default function (pi: ExtensionAPI) {
     }
     tasks.start(ctx);
   });
-  const tasks = registerFrontendTasks(pi);
+  const tasks = registerFrontendTasks(pi, { specialistMessages: true });
 }

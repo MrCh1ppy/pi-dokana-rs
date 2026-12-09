@@ -4,11 +4,13 @@ import {
   type ExtensionAPI, type ExtensionContext, type SessionEntry, type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { registerWorkerLifecycle, workerPeer } from "./worker-lifecycle.ts";
 import { SPECIALIST_ROLES, WRITE_ROLES, delegateTool, delegation, engineClient, isEventId, lastAssistant,
-  lockRole, object, requestId, result, syncHistory, text, unpackEvent, workerRole, type EventId, type Peer } from "./shared.ts";
+  lockRole, object, requestId, result, syncHistory, text, unpackEvent, workerRole, type EventId } from "./shared.ts";
 
 export default function (pi: ExtensionAPI) {
   const role = workerRole(process.env.DOKANA_IDENTITY);
+  registerWorkerLifecycle(pi);
   if (role !== "alfred") {
     const coding = role ? [createReadToolDefinition, createGrepToolDefinition, createFindToolDefinition,
       createLsToolDefinition].map((create) => create(process.cwd())) : [];
@@ -23,12 +25,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   // Existing engine-launched Alfred tasks still coordinate through wait.
-  const peer: Extract<Peer, { kind: "worker" }> = {
-    kind: "worker",
-    socket: text(process.env.DOKANA_SOCKET, "DOKANA_SOCKET"), token: text(process.env.DOKANA_TOKEN, "DOKANA_TOKEN"),
-    worker_id: text(process.env.DOKANA_WORKER_ID, "DOKANA_WORKER_ID"),
-    generation: text(process.env.DOKANA_GENERATION, "DOKANA_GENERATION"),
-  };
+  const peer = workerPeer();
   let client = engineClient(() => peer);
   const acked = new Set<EventId>();
 

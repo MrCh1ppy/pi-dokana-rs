@@ -9,14 +9,25 @@ pub(crate) fn db_call(db: &mut Connection, method: &str, p: &Value) -> Result<Va
     db_call_with_session_check(db, method, p, &|_| Err(anyhow!("no managed session file")))
 }
 
+#[cfg(test)]
 pub(crate) fn db_call_with_session_check(
     db: &mut Connection,
     method: &str,
     p: &Value,
     check_session: &dyn Fn(&str) -> Result<String>,
 ) -> Result<Value> {
+    store_call(db, method, p, check_session, &|_| {})
+}
+
+pub(crate) fn store_call(
+    db: &mut Connection,
+    method: &str,
+    p: &Value,
+    check_session: &dyn Fn(&str) -> Result<String>,
+    revoke: &dyn Fn(&str),
+) -> Result<Value> {
     match method {
-        "authorized_call" => authorized_call(db, p, check_session),
+        "authorized_call" => authorized_call(db, p, check_session, revoke),
         "start_task" => start_task(db, p),
         "validate_worker" => validate_worker(db, p),
         "task_runtime" => task_runtime(db, p),
@@ -24,9 +35,9 @@ pub(crate) fn db_call_with_session_check(
         "finish" => finish(db, p),
         "poll" => poll(db, p),
         "ack" => ack(db, p),
-        "wait" => wait(db, p),
+        "wait" => wait(db, p, revoke),
         "settled" => settled(db, p),
-        "cancel" => cancel(db, p),
+        "cancel" => cancel(db, p, revoke),
         "recover" => recover(db),
         _ => Err(anyhow!("unknown method")),
     }
@@ -193,7 +204,7 @@ fn authorize(db: &Connection, peer: &str, method: &str, p: &Value) -> Result<boo
         return Ok(false);
     }
     let valid = match method {
-        "delegate" | "settled" => true,
+        "delegate" => true,
         "wait" => {
             if let Some(req) = p["request_id"].as_str() {
                 db.query_row(
@@ -227,6 +238,7 @@ fn authorized_call(
     db: &mut Connection,
     p: &Value,
     check_session: &dyn Fn(&str) -> Result<String>,
+    revoke: &dyn Fn(&str),
 ) -> Result<Value> {
     let method = p["method"]
         .as_str()
@@ -252,6 +264,58 @@ fn authorized_call(
     if peer == "frontend" && method == "task_status" && !params["anchors"].is_array() {
         params["anchors"] = json!([]);
     }
+    if matches!(method, "steer" | "follow_up") {
+        let id = params["task_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("task_id required"))?;
+        ensure!(
+            params["message"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "message required"
+        );
+        let (owner, anchor, status, generation): (Option<String>, Option<String>, String, i64) = db
+            .query_row(
+                "SELECT owner_worker_id,anchor,status,generation FROM tasks WHERE id=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("target task not found"))?;
+        match peer {
+            "frontend" => {
+                ensure!(owner.is_none(), "target belongs to another owner");
+                let visible = params["anchors"].as_array().is_some_and(|anchors| {
+                    anchors.iter().all(Value::is_string)
+                        && anchor
+                            .as_ref()
+                            .is_some_and(|a| anchors.iter().any(|v| v == a))
+                });
+                ensure!(visible, "task is not on this branch");
+            }
+            "worker" => {
+                ensure!(
+                    owner.as_deref() == params["worker_id"].as_str()
+                        && is_worker_active(
+                            db,
+                            params["worker_id"].as_str().unwrap_or_default(),
+                            params["generation"].as_i64().unwrap_or(-1)
+                        )?,
+                    "method not authorized for this connection or generation"
+                );
+            }
+            _ => return Err(anyhow!("unknown connection kind")),
+        }
+        ensure!(status == "running", "target task is {status}, not running");
+        if let Some(expected) = params.get("target_generation") {
+            ensure!(
+                expected.as_i64() == Some(generation),
+                "stale target generation"
+            );
+        }
+        return Ok(json!({"generation":generation}));
+    }
     if method == "delegate" {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure!(
@@ -270,7 +334,7 @@ fn authorized_call(
     if method == "poll" {
         params["roots_only"] = json!(true);
     }
-    db_call_with_session_check(db, method, &params, check_session)
+    store_call(db, method, &params, check_session, revoke)
 }
 
 fn start_task(db: &mut Connection, p: &Value) -> Result<Value> {
@@ -499,7 +563,7 @@ fn ack(db: &Connection, p: &Value) -> Result<Value> {
     Ok(json!({"ok":true}))
 }
 
-fn wait(db: &mut Connection, p: &Value) -> Result<Value> {
+fn wait(db: &mut Connection, p: &Value, revoke: &dyn Fn(&str)) -> Result<Value> {
     let tx = db.transaction()?;
     let req_owned;
     let req = if let Some(req) = p["request_id"].as_str() {
@@ -547,6 +611,7 @@ fn wait(db: &mut Connection, p: &Value) -> Result<Value> {
         if !child {
             return Ok(json!({"empty":true}));
         }
+        revoke(worker);
         tx.execute("UPDATE tasks SET status='waiting',wait_request_id=?,settled=0 WHERE id=? AND generation=?",params![req,worker,generation])?;
     }
     tx.commit()?;
@@ -631,7 +696,7 @@ fn settled(db: &mut Connection, p: &Value) -> Result<Value> {
     Ok(json!({"action":"finish","worker_id":id,"resume":resume}))
 }
 
-fn cancel(db: &mut Connection, p: &Value) -> Result<Value> {
+fn cancel(db: &mut Connection, p: &Value, revoke: &dyn Fn(&str)) -> Result<Value> {
     let id = p["task_id"]
         .as_str()
         .ok_or_else(|| anyhow!("task_id required"))?;
@@ -649,6 +714,7 @@ fn cancel(db: &mut Connection, p: &Value) -> Result<Value> {
     if !matches!(status.as_str(), "queued" | "running" | "waiting") {
         return Ok(json!({"cancelled":false,"status":status}));
     }
+    revoke(id);
     let result = json!({"error":"cancelled by caller"});
     tx.execute("UPDATE tasks SET status='needs_review',result=?,generation=generation+1,wait_request_id=NULL WHERE id=?",params![serde_json::to_string(&result)?,id])?;
     append_terminal_event(&tx, id)?;

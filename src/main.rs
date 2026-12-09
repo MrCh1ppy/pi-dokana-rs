@@ -1,15 +1,19 @@
 use anyhow::{anyhow, Result};
 use std::{env, path::PathBuf};
 
+mod activation;
 mod daemon;
 mod db_actor;
 mod history;
+mod live;
 mod pi;
 #[path = "../adapters/pi_messages.rs"]
 mod pi_messages;
+mod pi_rpc;
 mod protocol;
 mod store;
 mod worker;
+mod worker_io;
 
 #[cfg(test)]
 mod tests;

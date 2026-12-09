@@ -95,6 +95,59 @@ fn started(db: &mut Connection, id: &str, request: &str, owner: Option<&str>) ->
 }
 
 #[test]
+fn live_input_checks_state_branch_owner_and_generations_without_mutation() {
+    let mut db = db();
+    add_task(&db, "root", "r", "running", 7, None);
+    add_task(&db, "child", "c", "running", 2, Some("root"));
+    db.execute("UPDATE tasks SET anchor='a'", []).unwrap();
+    let params = json!({"task_id":"root","anchors":["a"],"message":"note"});
+    for method in ["steer", "follow_up"] {
+        assert_eq!(
+            rpc(&mut db, None, method, params.clone()).unwrap()["generation"],
+            7
+        );
+        for (key, value, why) in [
+            ("anchors", json!(["b"]), "branch"),
+            ("task_id", json!("missing"), "not found"),
+            ("task_id", json!("child"), "owner"),
+            ("target_generation", json!(6), "stale"),
+        ] {
+            let mut p = params.clone();
+            p[key] = value;
+            assert!(rpc(&mut db, None, method, p)
+                .unwrap_err()
+                .to_string()
+                .contains(why));
+        }
+        let mut child = params.clone();
+        child["task_id"] = json!("child");
+        assert!(rpc(&mut db, Some(("root", 7)), method, child.clone()).is_ok());
+        assert!(rpc(&mut db, Some(("root", 6)), method, child).is_err());
+        for status in [
+            "queued",
+            "waiting",
+            "completed",
+            "needs_review",
+            "completed_with_unawaited",
+        ] {
+            db.execute("UPDATE tasks SET status=? WHERE id='root'", [status])
+                .unwrap();
+            assert!(rpc(&mut db, None, method, params.clone())
+                .unwrap_err()
+                .to_string()
+                .contains(status));
+        }
+        db.execute("UPDATE tasks SET status='running' WHERE id='root'", [])
+            .unwrap();
+    }
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
 fn delegate_is_idempotent_and_rejects_cross_worker_request_replay() {
     let mut db = db();
     let parent = started(&mut db, "parent", "p", None);
@@ -201,7 +254,7 @@ fn frontend_continuation_is_head_and_branch_bound_and_replays_after_head_moves()
         rpc(&mut db, Some((id, 1)), "settled", json!({"exited":true}))
             .unwrap_err()
             .to_string()
-            .contains("requires worker exit")
+            .contains("not authorized")
     );
     assert!(db_call(
         &mut db,
@@ -340,7 +393,11 @@ fn two_level_continuations_follow_parent_sessions_but_operations_use_the_current
         true
     );
     assert_eq!(
-        rpc(&mut db, b2_peer, "settled", json!({})).unwrap()["action"],
+        call(
+            &mut db,
+            "settled",
+            json!({"worker_id":b2,"generation":1,"exited":false})
+        )["action"],
         "wait"
     );
     assert_eq!(settle_after_exit(&mut db, c2, 1)["resume"], json!([b2]));
@@ -392,7 +449,11 @@ fn waiting_and_unsuccessful_heads_cannot_be_continued() {
                         .unwrap();
                 if request == "waiting" {
                     rpc(&mut db, peer, "wait", json!({"task_id":task_id(&child)})).unwrap();
-                    rpc(&mut db, peer, "settled", json!({})).unwrap();
+                    call(
+                        &mut db,
+                        "settled",
+                        json!({"worker_id":id,"generation":1,"exited":false}),
+                    );
                 } else {
                     settle_after_exit(&mut db, id, 1);
                 }
@@ -850,7 +911,7 @@ fn cleared_wait_requests_exit_without_publishing_a_terminal_event() {
             assert!(rpc(&mut db, peer, "settled", forged.clone())
                 .unwrap_err()
                 .to_string()
-                .contains("requires worker exit"));
+                .contains("not authorized"));
             assert!(rpc(&mut db, None, "settled", forged.clone()).is_err());
             assert!(rpc(&mut db, peer, "finish", forged).is_err());
         }

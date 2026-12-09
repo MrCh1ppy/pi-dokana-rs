@@ -15,13 +15,17 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::{mpsc, Mutex},
+    sync::{mpsc, oneshot, watch, Mutex},
 };
 
 use crate::{
+    activation::{Activation, Boundary},
     db_actor::Db,
     history,
-    pi::{pi_result, safe_error, verify_startup, worker_state, Event, Messages},
+    live::{Delivery, Inbox, Registry, DEADLINE},
+    pi::{safe_error, verify_startup, worker_state, Event, Messages},
+    pi_rpc::{Record, Reply, Session},
+    worker_io::{Request, Requests},
 };
 
 fn default_worker_bridge(engine: &Path) -> Result<PathBuf> {
@@ -101,6 +105,14 @@ impl TaskSpec {
 }
 
 enum WorkerCommand {
+    InputBoundary {
+        generation: i64,
+        open: bool,
+        boundary: Boundary,
+        connection: u64,
+        disconnect: watch::Receiver<()>,
+        ack: oneshot::Sender<Result<Option<u64>>>,
+    },
     Prompt(String),
     Finish,
     Cancel,
@@ -122,6 +134,7 @@ struct WorkerRun<'a> {
 #[derive(Clone)]
 pub(crate) struct Supervisor {
     db: Db,
+    pub(crate) live: Registry,
     cwd: PathBuf,
     scope: PathBuf,
     socket: PathBuf,
@@ -150,6 +163,7 @@ impl Supervisor {
         token: String,
     ) -> Self {
         Self {
+            live: db.live.clone(),
             db,
             cwd,
             scope,
@@ -157,6 +171,33 @@ impl Supervisor {
             token,
             workers: Arc::default(),
         }
+    }
+
+    pub(crate) async fn input_boundary(
+        &self,
+        id: &str,
+        generation: i64,
+        open: bool,
+        boundary: Boundary,
+        connection: u64,
+        disconnect: watch::Receiver<()>,
+    ) -> Result<oneshot::Receiver<Result<Option<u64>>>> {
+        let (ack, receipt) = oneshot::channel();
+        self.workers
+            .lock()
+            .await
+            .get(id)
+            .context("worker exited")?
+            .send(WorkerCommand::InputBoundary {
+                generation,
+                open,
+                boundary,
+                connection,
+                disconnect,
+                ack,
+            })
+            .map_err(|_| anyhow!("worker exited"))?;
+        Ok(receipt)
     }
 
     pub(crate) fn spawn(&self, id: &str) {
@@ -168,6 +209,9 @@ impl Supervisor {
     }
 
     pub(crate) async fn dispatch(&self, value: &Value) {
+        if value["action"] == "stale" {
+            return;
+        }
         let ids = value["resume"].as_array().cloned().unwrap_or_default();
         let map = self.workers.lock().await;
         for id in ids.iter().filter_map(Value::as_str) {
@@ -215,19 +259,16 @@ impl Supervisor {
             }
             workers.insert(id.to_owned(), sender);
         }
-        let outcome = self.run_task_inner(id, &mut commands).await;
-        if let Err(error) = &outcome {
-            if let Ok(status) = self.db.call("task_runtime", json!({"task_id":id})).await {
-                if status["status"] == "running" || status["status"] == "waiting" {
-                    let generation = status["generation"].as_i64().unwrap_or_default();
-                    let result = json!({
-                        "reason":"Pi worker supervisor failed",
-                        "error":safe_error(&error.to_string()),"task_id":id,"generation":generation,
-                    });
-                    if let Ok(value) = self.db.call("finish", json!({"task_id":id,"generation":generation,"status":"needs_review","result":result})).await {
-                        self.dispatch(&value).await;
-                    }
-                }
+        let mut claimed = None;
+        let outcome = self.run_task_inner(id, &mut commands, &mut claimed).await;
+        if let (Err(error), Some(generation)) = (&outcome, claimed) {
+            let result = json!({
+                "reason":"Pi worker supervisor failed",
+                "error":safe_error(&error.to_string()),"task_id":id,"generation":generation,
+            });
+            let failure = json!({"task_id":id,"generation":generation,"status":"needs_review","result":result});
+            if let Ok(value) = self.db.call("finish", failure).await {
+                self.dispatch(&value).await;
             }
         }
         self.workers.lock().await.remove(id);
@@ -238,11 +279,13 @@ impl Supervisor {
         &self,
         id: &str,
         commands: &mut mpsc::UnboundedReceiver<WorkerCommand>,
+        claimed: &mut Option<i64>,
     ) -> Result<()> {
         let started = self.db.call("start_task", json!({"task_id":id})).await?;
         if started["started"] != true {
             return Ok(());
         }
+        *claimed = started["generation"].as_i64();
         let TaskStart {
             prompt,
             generation,
@@ -337,25 +380,35 @@ impl Supervisor {
             path,
             expected_session_id,
         )?;
+        let session = state.session;
         let exit = self
-            .drive_worker(run, child, &mut input, &mut output, commands, prompt)
+            .drive_worker(
+                run,
+                child,
+                (&mut input, &mut output),
+                commands,
+                prompt,
+                &session,
+            )
             .await?;
 
         // Drain shutdown output so Pi cannot block on a full RPC pipe before exiting.
         drop(input);
         let status = tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::select! {
-                status = child.wait() => status,
-                _ = async { while let Ok(Some(_)) = output.next_line().await {} } => child.wait().await,
+            while let Some(line) = output.next_line().await? {
+                if matches!(exit, WorkerExit::Settle { .. }) {
+                    crate::pi::check_shutdown(&line)?;
+                }
             }
+            Ok::<_, anyhow::Error>(child.wait().await?)
         })
-            .await
-            .map_err(|_| {
-                anyhow!(
-                    "Pi worker {:?} did not exit after RPC stdin closed",
-                    run.pid
-                )
-            })??;
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "Pi worker {:?} did not exit after RPC stdin closed",
+                run.pid
+            )
+        })??;
         if matches!(exit, WorkerExit::Cancelled) {
             return Ok(());
         }
@@ -429,6 +482,7 @@ impl Supervisor {
             .env("DOKANA_WORKER_ID", id)
             .env("DOKANA_GENERATION", generation.to_string())
             .env("DOKANA_IDENTITY", &spec.identity)
+            .env("DOKANA_INPUT_BOUNDARIES", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -452,17 +506,93 @@ impl Supervisor {
         &self,
         run: &WorkerRun<'_>,
         child: &mut Child,
-        input: &mut ChildStdin,
-        output: &mut Lines<BufReader<ChildStdout>>,
+        pipes: (&mut ChildStdin, &mut Lines<BufReader<ChildStdout>>),
         commands: &mut mpsc::UnboundedReceiver<WorkerCommand>,
         prompt: String,
+        session: &Session,
     ) -> Result<WorkerExit> {
+        use tokio::time::Instant;
+        let (input, output) = pipes;
+        let mut activity = Activation::default();
+        let mut lifecycle: Option<watch::Receiver<()>> = None;
         let mut messages = Messages::default();
         let mut command = Some(WorkerCommand::Prompt(prompt));
+        let mut inbox: Option<Inbox> = None;
+        let mut io = Requests::default();
+        let mut new_activity_deadline = None;
+        type Check = std::pin::Pin<Box<dyn std::future::Future<Output = Option<Delivery>> + Send>>;
+        let mut checking: Option<Check> = None;
+        let mut fence_deadline = None;
+        let mut probe: Option<(u64, Instant)> = None;
+        let mut verified = false;
+        let mut fence: Option<oneshot::Sender<Result<Option<u64>>>> = None;
+        let mut settlement = None;
+        let mut prompt_pending = false;
+        let mut prompt_reply_deadline = None;
+        let mut compacting = false;
+        let mut busy_transition = false;
+        let mut busy_deadline = None;
+
         loop {
             if let Some(next) = command.take() {
                 match next {
-                    WorkerCommand::Prompt(message) => messages.prompt(input, message).await?,
+                    WorkerCommand::Prompt(message) => {
+                        activity.prompt()?;
+                        messages = Messages::default();
+                        verified = false;
+                        io.prompt(&message)?;
+                        // Prompt preparation (including extension hooks and model-backed
+                        // compaction) precedes `started`. Only bound the response once
+                        // an independent Active proves that preparation finished.
+                        prompt_pending = true;
+                    }
+                    WorkerCommand::InputBoundary {
+                        generation,
+                        open,
+                        boundary,
+                        connection,
+                        disconnect,
+                        ack,
+                    } => {
+                        let check =
+                            if ack.is_closed() || generation != run.generation || fence.is_some() {
+                                Err(anyhow!("stale worker input boundary"))
+                            } else if open {
+                                activity.active(&boundary, connection)
+                            } else {
+                                activity.before_idle(&boundary, connection)
+                            };
+                        if let Err(e) = check {
+                            let _ = ack.send(Err(e));
+                        } else if open {
+                            lifecycle = Some(disconnect);
+                            // ACK the hook first: Pi emits native agent_start only
+                            // after it returns. Do not admit until stdout corroborates it.
+                            inbox = None;
+                            settlement = None;
+                            verified = false;
+                            checking = None;
+                            io.seal();
+                            io.invalidate_probe();
+                            probe = None;
+                            busy_transition = false;
+                            busy_deadline = None;
+                            new_activity_deadline.get_or_insert(Instant::now() + DEADLINE);
+                            if prompt_pending {
+                                prompt_reply_deadline.get_or_insert(Instant::now() + DEADLINE);
+                            }
+                            ack.send(Ok(Some(activity.epoch)))
+                                .map_err(|_| anyhow!("Active waiter disconnected"))?;
+                        } else {
+                            // Pi is paused just BEFORE its final queue check. Seal admission,
+                            // then let every already-written command complete in Pi first.
+                            inbox = None;
+                            checking = None;
+                            io.seal();
+                            fence = Some(ack);
+                            fence_deadline = Some(Instant::now() + DEADLINE);
+                        }
+                    }
                     WorkerCommand::Finish => return Ok(WorkerExit::Finish),
                     WorkerCommand::Cancel => {
                         child.start_kill()?;
@@ -470,28 +600,135 @@ impl Supervisor {
                     }
                 }
             }
+            // No further writes once Pi settles. Commands already written may
+            // still have out-of-order responses in stdout. Never carry the inbox
+            // (or undelivered Pi queue) into a wait/resume prompt.
+            if io.drained() {
+                if let Some(ack) = fence.take() {
+                    ack.send(Ok(None))
+                        .map_err(|_| anyhow!("fence waiter disconnected"))?;
+                    activity.confirm_fence()?;
+                    fence_deadline = None;
+                }
+            }
+            if settlement.is_some()
+                && io.drained()
+                && !io.writing()
+                && !prompt_pending
+                && probe.is_none()
+                && !verified
+            {
+                ensure!(activity.proven(), "missing successful final input fence");
+                io.probe(activity.epoch)?;
+                probe = Some((activity.epoch, Instant::now() + DEADLINE));
+            }
+            if settlement.is_some() && verified {
+                let (status, result) = settlement.take().unwrap();
+                activity.parked();
+                verified = false;
+                let value = self
+                    .settle_task(run, "completed", Value::Null, false)
+                    .await?;
+                match value["action"].as_str() {
+                    Some("wait" | "resume") => (),
+                    Some("stale") => return Ok(WorkerExit::Finish),
+                    Some("exit") => return Ok(WorkerExit::Settle { status, result }),
+                    _ => bail!("unexpected action from live Pi settlement"),
+                }
+            }
+            // Keep timed-out IDs until their late replies arrive. In particular,
+            // never resume a waiting worker with an old RPC still executing in Pi.
+            // The caller has its own deadline; this barrier only gates settlement.
+            // A caller's receipt deadline is not a reason to abort Pi at its
+            // actionable boundary. A late reply may still release queued work.
+            let expiry = fence_deadline
+                .into_iter()
+                .chain(new_activity_deadline)
+                .chain(busy_deadline)
+                .chain(prompt_reply_deadline)
+                .chain(probe.map(|p| p.1))
+                .min();
             tokio::select! {
+                _ = async { lifecycle.as_mut().unwrap().changed().await }, if lifecycle.is_some() => bail!("worker lifecycle connection lost"),
+                _ = async { tokio::time::sleep_until(expiry.unwrap()).await }, if expiry.is_some() => {
+                    if new_activity_deadline.is_some_and(|d| d <= Instant::now()) { bail!("Pi activation start witness deadline exceeded"); }
+                    bail!("Pi prompt, final probe or input fence reconciliation deadline exceeded; unconfirmed delivery status unknown");
+                }
+                res=io.write_chunk(input),if io.writing()=>{res?;}
+                Some(delivery) = async { inbox.as_mut().unwrap().rx.recv().await }, if inbox.is_some() && !io.writing() && checking.is_none() => {
+                    if io.full() {
+                        delivery.not_sent("too many outstanding worker inputs");
+                        continue;
+                    }
+                    // Recheck the authenticated caller and target in the DB actor
+                    // immediately before admitting the write (cancel/wait fence).
+                    checking = Some(Box::pin(delivery.authorized(self.db.clone(),run.generation)));
+                }
+                authorized = async { checking.as_mut().unwrap().await }, if checking.is_some() => {
+                    checking = None;
+                    if let Some(delivery)=authorized { io.input(delivery)?; }
+                }
                 line = output.next_line() => {
                     let Some(line) = line? else {
                         let status = child.try_wait()?.and_then(|status| status.code());
                         let stderr = run.stderr.lock().await.join(" | ");
                         return Err(anyhow!("Pi worker {:?} RPC stdout closed (exit code {:?}); stderr: {}", run.pid, status, if stderr.is_empty() { "<empty>" } else { &stderr }));
                     };
-                    if let Event::Settled { message, aborted } = messages.receive(&line)? {
-                        let diagnostic = run.stderr.lock().await.clone();
-                        let (status, result) = pi_result(message, aborted, run.id, run.generation, run.pid, &diagnostic);
-                        let runtime = self.db.call("task_runtime", json!({"task_id":run.id})).await?;
-                        if !runtime["wait_request_id"].is_string() {
-                            return Ok(WorkerExit::Settle { status, result });
+                    let event = match io.decode(&line, &mut messages)? {
+                        Record::Event(event) => event,
+                        Record::Response(id, request, reply) => {
+                            match (request, reply) {
+                            (Request::Input(delivery), Reply::Input(outcome)) => delivery.respond(&id, outcome),
+                            (Request::Prompt, Reply::Started) => {
+                                prompt_pending = false;
+                                prompt_reply_deadline = None;
+                                if activity.awaiting_start() { new_activity_deadline.get_or_insert(Instant::now() + DEADLINE); }
+                            },
+                            (Request::Probe(epoch), Reply::State(state)) => {
+                                probe = None;
+                                if settlement.is_some() && epoch == activity.epoch {
+                                    if state.idle_for(session)? && activity.proven() {
+                                        verified = true;
+                                    } else {
+                                        // The candidate is no longer final. A real Active cancels
+                                        // this transition deadline; don't limit the subsequent run.
+                                        settlement = None;
+                                        busy_transition = true;
+                                        busy_deadline = (!compacting).then(|| Instant::now() + DEADLINE);
+                                    }
+                                }
+                            }
+                            _ => bail!("inconsistent Pi RPC metadata"),
+                            }
+                            continue;
                         }
-                        // Observe the wait, never submit a terminal result from a live process.
-                        let value = self.settle_task(run, "completed", Value::Null, false).await?;
-                        match value["action"].as_str() {
-                            Some("wait" | "resume") => (),
-                            Some("stale") => return Ok(WorkerExit::Finish),
-                            Some("exit") => return Ok(WorkerExit::Settle { status, result }),
-                            _ => bail!("unexpected action from live Pi settlement"),
+                    };
+                    match event {
+                        Event::CompactionStarted => {
+                            compacting = true;
+                            busy_deadline = None;
                         }
+                        Event::CompactionEnded => {
+                            compacting = false;
+                            if busy_transition { busy_deadline = Some(Instant::now() + DEADLINE); }
+                        }
+                        Event::AgentStarted => {
+                            activity.observed_start()?;
+                            if activity.admitting() { inbox=Some(self.live.open(run.id,run.generation,activity.epoch)); }
+                            if !activity.awaiting_start() { new_activity_deadline=None; }
+                            settlement=None;
+                            verified=false;
+                        }
+                        Event::Settled(final_output) => {
+                            if activity.settled_epoch()?.is_none(){new_activity_deadline.get_or_insert(Instant::now()+DEADLINE);continue;}
+                            inbox = None;
+                            checking=None;
+                            io.seal();new_activity_deadline=None;
+                            if !io.drained() && fence_deadline.is_none(){fence_deadline=Some(Instant::now()+DEADLINE);}
+                            let diagnostic = run.stderr.lock().await.clone();
+                            settlement = Some(final_output.result(run.id, run.generation, run.pid, &diagnostic));
+                        }
+                        Event::Other => (),
                     }
                 }
                 next = commands.recv() => match next {

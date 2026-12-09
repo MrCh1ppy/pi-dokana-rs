@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import { SPECIALIST_ROLES, cancelTool, delegateTool, delegation, engineClient, object, requestId, result,
   statusTool, syncHistory, text, unpackEvent, type Peer, type TaskEvent } from "./shared.ts";
 
@@ -78,7 +79,7 @@ type Front = {
   error?: string;
 };
 
-export function registerFrontendTasks(pi: ExtensionAPI) {
+export function registerFrontendTasks(pi: ExtensionAPI, { specialistMessages = false } = {}) {
   let active: Front | undefined;
 
   function close() {
@@ -201,5 +202,26 @@ export function registerFrontendTasks(pi: ExtensionAPI) {
       return result(await client.call("cancel", { task_id, request_id: requestId(ctx, callId, "cancel") }, signal));
     },
   });
+  if (specialistMessages) {
+    for (const { name, label, description } of [
+      { name: "steer", label: "Steer specialist",
+        description: "Queue an authorized correction for a running specialist task on this branch, after its current assistant turn and tool calls and before its next model call. This does not cancel an in-flight tool or undo changes." },
+      { name: "follow_up", label: "Follow up with specialist",
+        description: "Queue authorized additional work for a running specialist task on this branch, to be delivered after its current work and any steering messages. For a completed task, use delegate with its latest completed task_id and the same role instead." },
+    ] as const) {
+      pi.registerTool({ name, label, description,
+        parameters: Type.Object({ task_id: Type.String({ minLength: 1 }), message: Type.String({ minLength: 1 }) },
+          { additionalProperties: false }),
+        async execute(_callId, input, signal, _update, ctx) {
+          const client = clientFor(ctx), { anchors } = branchTasks(ctx);
+          const task_id = text(input.task_id, "task_id"), message = text(input.message, "message");
+          // The engine distinguishes missing, foreign and sibling-branch targets.
+          signal?.throwIfAborted();
+          syncHistory(ctx);
+          return result(await client.call(name, { task_id, message, anchors: [...anchors] }, signal));
+        },
+      });
+    }
+  }
   return { start, close };
 }

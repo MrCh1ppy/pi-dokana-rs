@@ -6,18 +6,21 @@ import { result } from "./shared.ts";
 
 const MAX_RESULTS = 100, MAX_BYTES = 16 * 1024, MAX_DEPTH = 64, MAX_SCANNED = 50_000;
 const DIRECTORY = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+// Linux O_PATH is not exposed by node:fs. It pins the final inode without
+// opening a FIFO/device for I/O and, with O_NOFOLLOW, pins a symlink itself.
+const PATH_ONLY = 0o10000000 | constants.O_NOFOLLOW;
 const fdPath = (fd: number) => `/proc/self/fd/${fd}`;
 
 type ListingKind = "file" | "dir" | "link" | "other";
 const encodedSize = (entry: unknown) => Buffer.byteLength(JSON.stringify(entry)) + 1;
 
-function bounded<T>(measure: (entry: T) => number = encodedSize) {
+function bounded<T>(measure: (entry: T) => number = encodedSize, maxBytes = MAX_BYTES) {
   const entries: T[] = [];
   const limits = new Set<string>();
   let bytes = 0;
   return { entries, limits, add(entry: T) {
     const size = measure(entry);
-    if (entries.length >= MAX_RESULTS || bytes + size > MAX_BYTES) {
+    if (entries.length >= MAX_RESULTS || bytes + size > maxBytes) {
       limits.add("output limit");
       return false;
     }
@@ -53,14 +56,53 @@ async function* directoryEntries(fd: number, signal: AbortSignal | undefined) {
   }
 }
 
-function lsPath(path: string) {
+function workspacePath(path: string, tool: "ls" | "read", file = tool !== "ls") {
+  const components = typeof path === "string" ? path.split("/") : [];
   if (typeof path !== "string" || !path || path.length > 4096 || /[\\\0]/.test(path) ||
-      path.startsWith("/") || /^[a-z]:/i.test(path) || path.split("/").includes("..")) {
-    throw new Error("Dokana: ls requires a workspace-relative directory path without '..'");
+      path.startsWith("/") || /^[a-z]:/i.test(path) || components.includes("..") ||
+      (file && (!components.at(-1) || components.at(-1) === "." || Buffer.from(path).toString("utf8") !== path))) {
+    throw new Error(`Dokana: ${tool} requires a workspace-relative ${file ? "file" : "directory"} path without '..'`);
   }
-  const parts = path.split("/").filter((part) => part && part !== ".");
-  if (parts.length > MAX_DEPTH) throw new Error(`Dokana: ls path exceeds ${MAX_DEPTH} directory levels`);
+  const parts = components.filter((part) => part && part !== ".");
+  if (parts.length - (file ? 1 : 0) > MAX_DEPTH) throw new Error(`Dokana: ${tool} path exceeds ${MAX_DEPTH} directory levels`);
   return parts;
+}
+
+async function readText(path: string, relative: string, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const openFile = (name: string, flags: number) => open(name, flags).catch((error) => {
+    throw new Error(`Dokana: cannot open workspace file ${JSON.stringify(relative)} (${error.code ?? "I/O error"})`);
+  });
+  const target = await openFile(path, PATH_ONLY);
+  try {
+    if (!(await target.stat()).isFile()) {
+      throw new Error(`Dokana: ${JSON.stringify(relative)} is not a regular workspace file (symlinks are not followed)`);
+    }
+    signal?.throwIfAborted();
+    // Reopen the validated inode, not the caller's path, which may now name something else.
+    const file = await openFile(fdPath(target.fd), constants.O_RDONLY);
+    try {
+      const buffer = Buffer.alloc(MAX_BYTES + 1);
+      let size = 0;
+      while (size < buffer.length) {
+        signal?.throwIfAborted();
+        const { bytesRead } = await file.read(buffer, size, buffer.length - size, size);
+        signal?.throwIfAborted();
+        if (bytesRead === 0) break;
+        size += bytesRead;
+      }
+      const truncated = size > MAX_BYTES;
+      const prefix = buffer.subarray(0, Math.min(size, MAX_BYTES));
+      const notText = () => new Error(`Dokana: ${JSON.stringify(relative)} is not UTF-8 text without NUL bytes`);
+      if (prefix.includes(0)) throw notText();
+      let text: string;
+      try {
+        // If the byte limit cuts a UTF-8 code point, omit that incomplete character.
+        text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(prefix, { stream: truncated });
+      } catch { throw notText(); }
+      return { path: relative, text, truncated };
+    } finally { await file.close(); }
+  } finally { await target.close(); }
 }
 
 function exactName(name: string) {
@@ -77,7 +119,7 @@ export function registerWorkspaceTools(pi: ExtensionAPI) {
     description: "List one directory (default: workspace root). Returns workspace-relative paths grouped as file and dir, with link and other when present. Does not follow symlinks; reports truncation.",
     parameters: Type.Object({ path: Type.Optional(Type.String({ minLength: 1, maxLength: 4096 })) }, { additionalProperties: false }),
     async execute(_id, { path = "." }, signal, _update, ctx) {
-      const parts = lsPath(path);
+      const parts = workspacePath(path, "ls");
       const prefix = parts.length ? `${parts.join("/")}/` : "";
       const output = bounded<[ListingKind, string]>(([, relative]) => encodedSize(relative));
       const list = async (fd: number, index: number): Promise<void> => {
@@ -131,6 +173,23 @@ export function registerWorkspaceTools(pi: ExtensionAPI) {
         throw new Error(`Dokana: no file with exact basename ${JSON.stringify(name)} in the workspace`);
       }
       return result({ paths: output.entries.sort(), ...metadata });
+    },
+  });
+
+  pi.registerTool({
+    name: "read", label: "Read workspace file",
+    description: "Read the first 16 KiB of one UTF-8 text file by workspace-relative path. Only regular files; symlinks are not followed. Returns path, text, and whether it was truncated.",
+    parameters: Type.Object({ path: Type.String({ minLength: 1, maxLength: 4096 }) }, { additionalProperties: false }),
+    async execute(_id, { path }, signal, _update, ctx) {
+      const parts = workspacePath(path, "read");
+      const relative = parts.join("/");
+      const descend = (fd: number, index: number): ReturnType<typeof readText> => {
+        signal?.throwIfAborted();
+        const child = `${fdPath(fd)}/${parts[index]}`;
+        if (index === parts.length - 1) return readText(child, relative, signal);
+        return withDirectory(child, parts.slice(0, index + 1).join("/"), (next) => descend(next, index + 1));
+      };
+      return result(await workspace(ctx.cwd, (fd) => descend(fd, 0)));
     },
   });
 }

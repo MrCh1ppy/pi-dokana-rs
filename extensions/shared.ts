@@ -171,7 +171,7 @@ function connect({ socket: path, ...hello }: Peer) {
     } catch (error) { close(new Error(`Dokana: ${error}`)); }
   });
 
-  async function send(method: string, params: Params): Promise<unknown> {
+  async function send(method: string, params: Params, writing?: () => void): Promise<unknown> {
     if (failure) throw failure;
     const id = ++next;
     const frame = JSON.stringify({ jsonrpc: "2.0", id, method, params });
@@ -179,6 +179,7 @@ function connect({ socket: path, ...hello }: Peer) {
     try {
       return await new Promise((resolve, reject) => {
         pending.set(id, { resolve, reject });
+        writing?.();
         socket.write(`${frame}\n`);
       });
     } finally {
@@ -195,9 +196,13 @@ export function engineClient(discover: () => Peer | Promise<Peer>) {
 
   return {
     async call(method: string, params: Params = {}, signal?: AbortSignal): Promise<unknown> {
+      // New methods are non-replaying by default. Legacy delegate/wait use
+      // stable request selectors; status/poll are reads and ack is idempotent.
+      const once = !["delegate", "wait", "task_status", "poll", "ack", "cancel"].includes(method);
+      let possiblyWritten = false;
       for (let attempt = 0; ; attempt++) {
         signal?.throwIfAborted();
-        if (closed) throw new Error("Dokana: client closed");
+        if (closed) throw new Error(once ? "Dokana: message not sent: client closed" : "Dokana: client closed");
         const opening = connection ??= Promise.resolve().then(discover).then((peer) => {
           if (closed) throw new Error("Dokana: client closed");
           const conn = connect(peer);
@@ -206,15 +211,17 @@ export function engineClient(discover: () => Peer | Promise<Peer>) {
         try {
           const conn = await opening;
           signal?.throwIfAborted();
-          return await conn.send(method, params);
+          return await conn.send(method, params, () => { possiblyWritten = true; });
         } catch (error) {
           if (error instanceof RemoteError) {
             // A rejected hello must not poison the next call's connection.
             void opening.catch(() => { if (connection === opening) connection = undefined; });
+            if (once && !possiblyWritten) throw new Error(`Dokana: message not sent: ${error.message}`);
             throw error;
           }
-          signal?.throwIfAborted();
           if (connection === opening) connection = undefined;
+          if (once) throw new Error(`Dokana: ${possiblyWritten ? "delivery status unknown; do not retry" : "message not sent"}: ${error}`);
+          signal?.throwIfAborted();
           if (attempt) throw error;
           // Replay the same params (including request_id), not a new operation.
         }

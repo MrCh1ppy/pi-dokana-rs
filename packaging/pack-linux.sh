@@ -14,7 +14,7 @@ mkdir -p "$stage"/{bin,extensions,prompts,node_modules,deps}
 install -m 755 "$repo/target/$target/release/dokana-engine" "$stage/bin/"
 install -m 644 packaging/package.json "$stage/package.json"
 install -m 644 packaging/README.md "$stage/README.md"
-install -m 644 extensions/{plugin,frontend,frontend-tasks,worker-bridge,shared,model-config,workspace-tools}.ts "$stage/extensions/"
+install -m 644 extensions/{plugin,frontend,frontend-tasks,worker-bridge,worker-lifecycle,shared,model-config,workspace-tools}.ts "$stage/extensions/"
 install -m 644 prompts/{alfred,explorer,oracle,low-worker,medium-worker,deep-worker,frontend-worker}.md "$stage/prompts/"
 
 # Use the same pinned dependency and lockfile as the source extensions. Stage in
