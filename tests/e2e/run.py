@@ -29,9 +29,10 @@ SPECIALISTS = (*READ_ONLY, *WRITABLE)
 THINKING = {"alfred": "medium", **dict.fromkeys(READ_ONLY, "low"),
             **dict.fromkeys(WRITABLE, "high")}
 READ_TOOLS = {"read", "grep", "find", "ls"}
-FRONTEND_TOOLS = {"delegate", "task_status", "cancel", "steer", "follow_up", "ls", "find_exact", "read", "bash"}
-ROLE_TOOLS = {"alfred": {"delegate", "wait"},
-              **dict.fromkeys(READ_ONLY, READ_TOOLS), **dict.fromkeys(WRITABLE, READ_TOOLS | {"bash", "edit", "write"})}
+FRONTEND_TOOLS = {"delegate", "session_status", "task_status", "cancel", "send", "ls", "find_exact", "read", "bash"}
+ROLE_TOOLS = {"alfred": {"delegate", "session_status", "wait", "send"},
+              **dict.fromkeys(READ_ONLY, READ_TOOLS | {"send"}),
+              **dict.fromkeys(WRITABLE, READ_TOOLS | {"bash", "edit", "write", "send"})}
 TIMEOUT = 20
 FRONTEND = REPO / "extensions/frontend.ts"
 PLUGIN = REPO / "extensions/plugin.ts"
@@ -990,18 +991,28 @@ def lost_receipt(binary, engine):
     seen = []
     class DropReply(StreamRequestHandler):
         def handle(self):
+            owned = set()
             for line in self.rfile:
                 req = json.loads(line)
                 method = req['method']
-                if method in ('steer', 'follow_up'):
-                    seen.append(method)
+                if method in ('send', 'steer', 'follow_up'):
+                    p = req['params']
+                    seen.append((method, p.get('mode'), p['task_id'], p['message'], p['task_id'] in owned))
                     return
-                result = {'hello': {'ok': True}, 'delegate': {'task_id': 'live-task'}, 'poll': {'empty': True}}[method]
+                if method == 'delegate':
+                    # Each lost reply closes the creating connection, so delegate
+                    # a fresh job before faulting the next independent send.
+                    task = req['params']['prompt']
+                    owned.add(task)
+                    result = {'task_id': task, 'session_id': task, 'request_id': req['params']['request_id']}
+                else:
+                    result = {'hello': {'ok': True}, 'poll': {'empty': True},
+                              'frontend_live_poll': {'messages': []}}[method]
                 self.wfile.write((json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result})+'\n').encode())
     def reply(request, pid):
         messages, users, tools = split_messages(request)
         if users[-1] in ('steer', 'follow_up') and messages[-1]['role'] != 'tool':
-            return tool('lost_'+users[-1], users[-1], task_id='live-task', message='do not replay')
+            return tool('lost_'+users[-1], 'send', mode=users[-1], task_id='live-'+users[-1], message='do not replay')
         return frontend_reply(messages, users, tools)
     with tempfile.TemporaryDirectory(prefix='dk-lost-', dir='/tmp') as d:
         sock = str(Path(d)/'engine.sock')
@@ -1014,14 +1025,15 @@ def lost_receipt(binary, engine):
             thread.start()
             try:
                 with launch(binary, reply, [FRONTEND], executable) as pi:
-                    assert pi.submit('e2e-job-lost') == 'live-task'
-                    for name in ('steer', 'follow_up'):
-                        start = pi.prompt(name)
-                        event = pi.wait(name, lambda e: e.get('type') == 'tool_execution_end' and e.get('toolName') == name, start)
+                    for mode in ('steer', 'follow_up'):
+                        task = 'live-'+mode
+                        assert pi.submit(task) == task
+                        start = pi.prompt(mode)
+                        event = pi.wait(mode, lambda e: e.get('type') == 'tool_execution_end' and e.get('toolName') == 'send', start)
                         assert event['isError'] and 'delivery status unknown; do not retry' in text(event['result']), event
-                        assert event['result']['details'] == {'delivery_status':'unknown', 'task_id':'live-task'}, event
+                        assert event['result']['details'] == {'delivery_status':'unknown', 'task_id':task}, event
                         pi.settled(start)
-                    assert seen == ['steer','follow_up'], seen
+                    assert seen == [('send', m, 'live-'+m, 'do not replay', True) for m in ('steer', 'follow_up')], seen
             finally:
                 server.shutdown()
                 thread.join()
@@ -1089,16 +1101,16 @@ def steer_follow_up(binary, engine, *, package=None):
                 if marker[key] in latest:
                     model_deliveries.setdefault(key, []).append(latest)
                 if latest.startswith(f"e2e-message-{key}-steer "):
-                    return tool(f"message_{key}_steer", "steer", task_id=latest.split()[1], message=steer[key])
+                    return tool(f"message_{key}_steer", "send", mode="steer", task_id=latest.split()[1], message=steer[key])
                 if latest.startswith(f"e2e-message-{key}-follow "):
-                    return tool(f"message_{key}_follow", "follow_up", task_id=latest.split()[1], message=follow[key])
+                    return tool(f"message_{key}_follow", "send", mode="follow_up", task_id=latest.split()[1], message=follow[key])
         return frontend_reply(messages, users, tools)
 
     frontend = package / 'extensions/frontend.ts' if package else FRONTEND
     with launch(binary, reply, [frontend], engine, package=package) as pi:
-        def invoke(key, name, task_id, *, error=None):
-            start = pi.prompt(f"e2e-message-{key}-{'steer' if name == 'steer' else 'follow'} {task_id}")
-            event = pi.wait(name, lambda e: e.get("type") == "tool_execution_end" and e.get("toolName") == name,
+        def invoke(key, mode, task_id, *, error=None):
+            start = pi.prompt(f"e2e-message-{key}-{'steer' if mode == 'steer' else 'follow'} {task_id}")
+            event = pi.wait(mode, lambda e: e.get("type") == "tool_execution_end" and e.get("toolName") == "send",
                             start)
             pi.settled(start)
             if error is not None:
@@ -1479,13 +1491,13 @@ def branch(binary, engine):
                 assert not event["isError"] and event["result"]["details"] == expected, event
                 assert json.loads(text(event["result"])) == expected, event
                 print(f"task_status frontend {args or 'list'}: {expected}")
-            for name in ("task_status", "cancel", "steer", "follow_up"):
+            for name, mode in [("task_status", None), ("cancel", None), ("send", "steer"), ("send", "follow_up")]:
                 args = {"task_id": owner_id}
-                if name in ("steer", "follow_up"):
-                    args["message"] = "must not reach the sibling branch"
+                if mode:
+                    args.update(mode=mode, message="must not reach the sibling branch")
                 event = branch_tool(name, **args)
                 assert event["isError"] and "task is not on this branch" in text(event["result"]), event
-                if name in ('steer', 'follow_up'):
+                if name == "send":
                     assert event['result']['details'] == {'delivery_status':'not_sent','task_id':owner_id}, event
                 print(f"{name} frontend sibling denial: {text(event['result'])}")
             with observe(pi) as (rpc, _):

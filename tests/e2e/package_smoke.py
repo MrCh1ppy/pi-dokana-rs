@@ -61,7 +61,7 @@ def build(root):
         "./extensions/plugin.ts"
     ]
     assert {p.stem for p in (pkg / "extensions").glob("*.ts")} == set(
-        "plugin frontend frontend-tasks worker-bridge worker-lifecycle shared live-receipt task-result model-config workspace-tools".split()
+        "plugin frontend frontend-tasks frontend-live worker-bridge worker-lifecycle shared live-receipt task-result model-config workspace-tools".split()
     )
     assert {p.stem for p in (pkg / "prompts").glob("*.md")} == {
         "alfred",
