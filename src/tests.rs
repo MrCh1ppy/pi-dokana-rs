@@ -761,7 +761,7 @@ fn recovery_reconciles_claimed_unacked_result_with_event_and_generation() {
     assert_eq!(
         parent,
         json!({
-            "task_id":"parent","status":"needs_review","diagnostic":{
+            "task_id":"parent","status":"needs_review","accepting_messages":false,"diagnostic":{
                 "reason":"Task needs review; see the terminal event for details",
                 "unacknowledged_events":[{
                     "event_id":event_id,"status":"completed","acked":false
@@ -1007,7 +1007,7 @@ fn early_settled_parent_exposes_unawaited_child_state() {
     assert_eq!(
         state,
         json!({
-            "task_id":"parent","status":"completed_with_unawaited","unawaited":[{"task_id":"child","status":"queued"}]
+            "task_id":"parent","status":"completed_with_unawaited","accepting_messages":false,"unawaited":[{"task_id":"child","status":"queued"}]
         })
     );
     let event = call(&mut db, "poll", json!({}));
@@ -1031,15 +1031,15 @@ fn early_settled_parent_exposes_unawaited_child_state() {
 #[test]
 fn task_status_needs_only_metadata_and_bounds_unacknowledged_events() {
     let mut db = Connection::open_in_memory().unwrap();
-    // No result/anchor/generation columns: even exceptional status must not read them.
-    db.execute_batch("CREATE TABLE tasks(id TEXT PRIMARY KEY,status TEXT,owner_worker_id TEXT);
+    // Read generation for the ephemeral join, never results or anchors.
+    db.execute_batch("CREATE TABLE tasks(id TEXT PRIMARY KEY,status TEXT,owner_worker_id TEXT,generation INTEGER);
         CREATE TABLE events(id INTEGER PRIMARY KEY,task_id TEXT,status TEXT,acked INTEGER,claimed_by TEXT);
-        INSERT INTO tasks VALUES('parent','running',NULL),('child','completed','parent'),('other','completed',NULL);
+        INSERT INTO tasks VALUES('parent','running',NULL,1),('child','completed','parent',1),('other','completed',NULL,1);
         INSERT INTO events VALUES(1,'child','completed',1,'parent'),(2,'other','completed',0,NULL),
             (3,'child','completed',0,NULL);").unwrap();
     assert_eq!(
         call(&mut db, "task_status", json!({"task_id":"parent"})),
-        json!({"task_id":"parent","status":"running"})
+        json!({"task_id":"parent","status":"running","accepting_messages":false})
     );
     for value in [json!(true), json!(false), Value::Null] {
         let error = db_call(
@@ -1073,6 +1073,52 @@ fn task_status_needs_only_metadata_and_bounds_unacknowledged_events() {
 }
 
 #[test]
+fn status_snapshot_requires_running_and_current_receiving_generation() {
+    let mut db = db();
+    let live = crate::live::Registry::default();
+    let mut endpoint = live.open("t", 2, 1);
+    add_task(&db, "t", "req", "running", 1, None);
+    db.execute("UPDATE tasks SET anchor='a'", []).unwrap();
+    let snapshot = |db: &mut Connection, expected| {
+        for p in [
+            json!({"anchors":["a"]}),
+            json!({"anchors":["a"],"task_id":"t"}),
+        ] {
+            let v = crate::store::store_call(
+                db,
+                "authorized_call",
+                &envelope(None, "task_status", p),
+                &|_| unreachable!(),
+                &live,
+            )
+            .unwrap();
+            let row = v["tasks"].get(0).unwrap_or(&v);
+            assert_eq!(row["accepting_messages"], Value::Bool(expected));
+            assert!(row.get("generation").is_none());
+        }
+    };
+    snapshot(&mut db, false);
+    db.execute("UPDATE tasks SET generation=2", []).unwrap();
+    snapshot(&mut db, true);
+    for status in [
+        "queued",
+        "waiting",
+        "waiting_child",
+        "resuming",
+        "completed",
+        "completed_with_unawaited",
+        "needs_review",
+        "cancelled",
+    ] {
+        db.execute("UPDATE tasks SET status=?", [status]).unwrap();
+        snapshot(&mut db, false);
+    }
+    endpoint.rx.close();
+    db.execute("UPDATE tasks SET status='running'", []).unwrap();
+    snapshot(&mut db, false);
+}
+
+#[test]
 fn task_status_summary_scopes_frontend_anchors_and_worker_direct_children() {
     let mut db = db();
     add_task(&db, "branch-a", "a", "running", 1, None);
@@ -1088,12 +1134,12 @@ fn task_status_summary_scopes_frontend_anchors_and_worker_direct_children() {
     let frontend = call(&mut db, "task_status", json!({"anchors":["anchor-a"]}));
     assert_eq!(
         frontend,
-        json!({"running_count":1,"pending_events":1,"tasks":[{"task_id":"branch-a","status":"running"}]})
+        json!({"running_count":1,"pending_events":1,"tasks":[{"task_id":"branch-a","status":"running","accepting_messages":false}]})
     );
     let worker = call(&mut db, "task_status", json!({"worker_id":"branch-a"}));
     assert_eq!(
         worker,
-        json!({"running_count":0,"pending_events":0,"tasks":[{"task_id":"child","status":"completed","unawaited":[{"task_id":"grandchild","status":"running"}]}]})
+        json!({"running_count":0,"pending_events":0,"tasks":[{"task_id":"child","status":"completed","accepting_messages":false,"unawaited":[{"task_id":"grandchild","status":"running"}]}]})
     );
     assert!(db_call(
         &mut db,

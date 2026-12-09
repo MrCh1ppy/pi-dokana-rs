@@ -536,7 +536,7 @@ def completed(pi, rpc, task, marker):
         assert status == "completed", (task, status, terminal)
         if anchor:
             row = rpc("task_status", task_id=task)
-            assert row == {"task_id": task, "status": "completed"}, row
+            assert row == {"task_id": task, "status": "completed", "accepting_messages": False}, row
         with journal(pi) as db:
             (payload,) = db.execute("SELECT result FROM events WHERE task_id=?", (task,)).fetchone()
         assert json.loads(payload) == marker, payload
@@ -839,7 +839,7 @@ def result_frames(binary, engine):
                 if job.endswith("-text"):
                     assert worker["stopReason"] == "stop" and any(p["type"] == "text" for p in worker["content"]), worker
                     assert text(worker) == expected, worker
-                    assert row == {"task_id": task, "status": "completed"}, row
+                    assert row == {"task_id": task, "status": "completed", "accepting_messages": False}, row
                     assert details["status"] == "completed" and details["result"] == expected, details
                     assert body == expected, f"foreground did not show the final text verbatim: {body!r}"
                 else:
@@ -1250,10 +1250,13 @@ def hot_wait(binary, engine):
             with observe(pi) as (rpc, _):
                 parent_id, anchor = submit_alfred(rpc, parent)
                 assert parent_ready.wait(TIMEOUT)
+                assert rpc('task_status', task_id=parent_id)['accepting_messages'] is True
                 assert rpc('follow_up', task_id=parent_id, anchors=[anchor], message=after_stage)['disposition'] == 'queued'
                 parent_release.set()
             child_pid = child.started(pi)
             until("worker wait returned waiting + terminate", lambda: pending_wait(pi), pi.diagnostics)
+            with observe(pi) as (rpc, _):
+                assert rpc('task_status', task_id=parent_id)['accepting_messages'] is False
             assert len(parent_pids) == 2 and parent_pids[0] not in (child_pid, pi.proc.pid), parent_pids
             assert Path(f"/proc/{parent_pids[0]}").exists(), "parent exited while waiting for child"
             with observe(pi) as (rpc, _):
@@ -1302,7 +1305,7 @@ def two_child_wait(binary, engine):
             with observe(pi, worker=pid) as (rpc, _):
                 status = rpc("task_status")
             assert status == {"running_count": 1, "pending_events": 0,
-                              "tasks": [{"task_id": receipts[a]["task_id"], "status": "running"}]}, status
+                              "tasks": [{"task_id": receipts[a]["task_id"], "status": "running", "accepting_messages": True}]}, status
             return tool("two_delegate_b", "delegate", role=b.role, prompt=b.job)
         if step == 3:
             receipts[b] = take(last, "two_delegate_b")
@@ -1436,7 +1439,7 @@ def branch(binary, engine):
             pi.navigate(seed)
             sibling_id = pi.submit(sibling.job)
             sibling.started(pi)
-            own = {"task_id": sibling_id, "status": "running"}
+            own = {"task_id": sibling_id, "status": "running", "accepting_messages": True}
             for args, expected in [({"task_id": sibling_id}, own), ({}, {
                     "running_count": 1, "pending_events": 0, "tasks": [own]})]:
                 event = branch_tool("task_status", **args)
@@ -1465,7 +1468,7 @@ def branch(binary, engine):
                     (sibling_anchor,) = db.execute("SELECT anchor FROM tasks WHERE id=?", (sibling_id,)).fetchone()
                 pending = rpc("task_status", anchors=[sibling_anchor])
                 assert pending == {"running_count": 0, "pending_events": 1,
-                                   "tasks": [{"task_id": sibling_id, "status": "completed"}]}, pending
+                                   "tasks": [{"task_id": sibling_id, "status": "completed", "accepting_messages": False}]}, pending
                 busy_release.set()
                 pi.assistant("e2e branch busy turn finished", busy_start)
                 pi.settled(busy_start)
@@ -1479,7 +1482,7 @@ def branch(binary, engine):
                 cleared = until("task_status pending event count reaches zero after ACK", pending_cleared,
                                pi.diagnostics)
                 assert cleared == {"running_count": 0, "pending_events": 0,
-                                   "tasks": [{"task_id": sibling_id, "status": "completed"}]}, cleared
+                                   "tasks": [{"task_id": sibling_id, "status": "completed", "accepting_messages": False}]}, cleared
                 assert all(owner.marker not in text(e.get("message", {})) for e in pi.events[start:]), pi.diagnostics()
                 owner_event = rpc("poll")["event"]
                 assert owner_event["task_id"] == owner_id, "owner event must remain pending on sibling branch"
@@ -1746,7 +1749,7 @@ def recovery(binary, engine):
         with observe(pi) as (rpc, daemon_pid):
             before = rpc("task_status", task_id=task)
             old_generation = generation()
-            assert before == {"task_id": task, "status": "running"} and old_generation > 0, before
+            assert before == {"task_id": task, "status": "running", "accepting_messages": True} and old_generation > 0, before
             assert daemon_pid != pi.proc.pid and daemon_pid in descendants(), daemon_pid
             with watch_process(daemon_pid) as daemon:
                 signal.pidfd_send_signal(daemon, signal.SIGKILL)
@@ -1815,7 +1818,7 @@ def plugin(binary, engine):
             returning.started(pi)
             status = invoke("task_status", task_id=task)
             assert not status["isError"] and status["result"]["details"] == {
-                "task_id": task, "status": "running"}, status
+                "task_id": task, "status": "running", "accepting_messages": True}, status
 
             with observe(pi) as (rpc, _):
                 assert pi.rpc("new_session")["cancelled"] is False

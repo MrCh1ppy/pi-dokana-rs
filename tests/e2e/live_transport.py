@@ -164,6 +164,16 @@ def exercise(root, listener, token, path):
         assert pi.recv() == {"task": task}
         return pi, task
 
+    def snapshot(task, anchor, accepting, status="running"):
+        # Wait on the observed state, not on cross-stream ordering of hook/stdout.
+        deadline = time.monotonic() + 5
+        while True:
+            row = client.call("task_status", task_id=task, anchors=[anchor])
+            if row["accepting_messages"] is accepting and row["status"] == status:
+                break
+            assert time.monotonic() < deadline, row
+        assert client.call("task_status", anchors=[anchor])["tasks"] == [row]
+
     def send(n, op, task, anchor):
         client.request(n, op, task_id=task, message=str(n), anchors=[anchor])
 
@@ -383,6 +393,7 @@ def exercise(root, listener, token, path):
     # Hold prompt preparation across a full protocol timeout, using the other
     # worker's missing-witness transaction as the release barrier (not a sleep).
     preparing, prepared = start("slow-preflight")
+    snapshot(prepared, "slow-preflight", False)
     silent, missing_start = start("silent-native-start")
     deadline = time.monotonic() + 9
     while not (
@@ -398,9 +409,18 @@ def exercise(root, listener, token, path):
     assert "activation start witness deadline" in row[1], row
     preparing.send(release=True)
     assert preparing.recv()["started"]
+    snapshot(prepared, "slow-preflight", True)
+    fenced(preparing)
+    snapshot(prepared, "slow-preflight", False)
+    send(710, "steer", prepared, "slow-preflight")
+    assert client.recv()["error"]["data"] == {"delivery_status":"not_sent", "task_id":prepared}
+    preparing.send(open=True)
+    assert preparing.recv()["opened"]["activation"] == 2
+    snapshot(prepared, "slow-preflight", True)
     fenced(preparing)
     settle(preparing)
     preparing.send(**probe(preparing, prepared))
+    snapshot(prepared, "slow-preflight", False, "completed")
 
     fenced(pi)
     settle(pi)

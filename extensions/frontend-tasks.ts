@@ -187,7 +187,7 @@ export function registerFrontendTasks(pi: ExtensionAPI, { specialistMessages = f
     },
   });
   pi.registerTool({ ...statusTool,
-    description: "Read a lightweight status summary for one task or all known tasks on the current branch. Results arrive separately as background messages. 严禁使用该工具进行忙等待",
+    description: "Read a lightweight status summary for one task or all known tasks on the current branch. accepting_messages is a live snapshot, not reserved capacity. Results arrive separately as background messages. 严禁使用该工具进行忙等待",
     async execute(_id, { task_id }, signal, _update, ctx) {
       const client = clientFor(ctx), { tasks, anchors } = branchTasks(ctx);
       if (task_id !== undefined) {

@@ -57,7 +57,7 @@ fn run(path: PathBuf, cwd: PathBuf, rx: std_mpsc::Receiver<DbOp>, registry: Regi
             &method,
             &params,
             &|key| history_fingerprint(scope, key, &cwd),
-            &|id| registry.revoke(id),
+            &registry,
         )
         .map_err(|error| format!("{error:#}"));
         let _ = reply.send(result);

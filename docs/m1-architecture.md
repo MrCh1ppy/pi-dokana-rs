@@ -35,7 +35,7 @@ Successful `steer` and `follow_up` still return exactly `{task_id,rpc_id,disposi
 
 `live` shares write progress and the optional opaque native ID between the worker and caller. Allocation and withdrawal use the same lock; Pi framing stays in the adapter. Losing a caller does not retire written requests. `protocol` projects typed failures to `error.data`; other methods retain their old error envelope. The frontend tracks each *user request* separately from the connection's `hello`. Failure to connect/authenticate is definitely before the user write. After a possible user write, a lost reply or an old/malformed response defaults to `unknown` even if the native ID never reached the frontend. Neither method retries. The extension returns an error **result**, not a thrown exception. The display string is not the classification API. Native refusal prose is untrusted and may echo inputs: only fixed descriptions are published, never raw frames or command arguments.
 
-**Phase boundary.** Pure worker completion-state extraction, `accepting_messages`, Alfred tool policies and isolated package installation remain later phases.
+**Status snapshot.** In the serialized DB actor, `task_status` selects only authorized rows under its existing owner/attested-branch filter. Each internal row carries its persisted generation. For one task or a list item, `accepting_messages` is true only for `running` with a receiving `Registry` endpoint of that generation. The actor never enumerates endpoints to discover tasks. No copied activation flag, SQLite migration, Pi polling, or exposed generation. The endpoint can close, be superseded or be full by the time a send is checked. This snapshot neither authorizes nor reserves delivery.
 
 ## M1.1 phase 3: per-worker completion proof
 
@@ -55,7 +55,15 @@ The single worker actor passes accepted observations and an explicit `Instant` t
 | Probe | candidate issues probe | matching state reply or superseding activation |
 | Busy to activity | busy reply outside observed compaction | new activity/settlement; compaction start suspends and end re-arms, including compaction begun before busy |
 
-Expiry fails closed. There is no ordinary model/tool runtime limit. The actor schedules the wake. Frame writes (`worker_io`), caller receipt/authorization (`live`), lifecycle ACK (`protocol`), startup/shutdown (`worker`), and frontend socket timeout retain their own clocks.
+Expiry fails closed. There is no ordinary model/tool runtime limit. The actor schedules the wake. Frame writes (`worker_io`), caller receipt/authorization (`live`), lifecycle ACK (`protocol`), startup/shutdown (`worker`), and frontend socket timeout retain their own clocks:
+
+| Owner | Arm / window | Clear | Expiry |
+| --- | --- | --- | --- |
+| `live` | submission, 5 s shared by authorization, receipt and input write | rejection or correlated reply releases caller; written ticket survives caller loss | `not_sent` before write, otherwise `unknown` |
+| `worker_io` | stage prompt/probe, 5 s; input inherits submit deadline | frame fully written or unwritten input withdrawn | partial-frame failure closes transport; never splice/replay |
+| `protocol` | send lifecycle boundary to worker, 10 s | worker ACK/error | hook fails; no successful fence proof |
+| `worker` | startup state handshake / stdin closed on exit, 10 s each | validated state / drained stdout and reaped process | supervisor failure, no fallback success |
+| TS `engineClient` | pending JSON-RPC request, 10 s default | response, abort or connection close | close connection; for live messages classify by possible user write, no replay |
 
 ## M1 protocol
 

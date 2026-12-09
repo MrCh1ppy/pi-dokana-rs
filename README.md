@@ -27,7 +27,7 @@ Rust 测试涵盖幂等委派、工作进程等待与恢复之间的竞态、单
 | 专员 | `deep-worker` | 复杂实现和诊断，如跨模块、并发或持久化问题 | 四个只读工具，加 `bash`、`edit`、`write` |
 | 专员 | `frontend-worker` | 视觉、交互、响应式设计及前端实现 | 四个只读工具，加 `bash`、`edit`、`write` |
 
-表中列的是模型可调用的工具，不是底层 RPC 方法。前台 Alfred 可用 `ls` 列出工作区目录项，用 `find_exact` 按区分大小写的完整文件名查找文件，用 `read({path})` 读取工作区相对路径所指向的单个 UTF-8 文本文件（最多前 16 KiB），并用 `bash({command, timeout?})` 执行 Shell 命令。`ls`、`find_exact`、`read` 不跟随工作区内的符号链接，结果截断时会注明；`bash` 是 Pi 1.8 的原生 Shell 工具，支持标准 `command` 和可选 `timeout` 参数。提示词要求 Alfred 默认保持只读：写入必须有用户明确授权和具体计划，陌生项目先由 Explorer 了解结构，需要扩大范围时先停下做只读调查，超出授权时先向用户确认。详见 [Pi 扩展说明](extensions/README.md)。Pi 的手动 `!` 命令仍由用户控制，不是 Alfred 的工具。扩展校验委派目标，并按角色注册或启用工具；引擎只执行通用的连接类型、任务归属与代次检查，不校验业务角色路由。按下文方式启动时，Pi 使用 `--no-approve`，不逐次弹出工具审批；委派给 `deep-worker` 也无需单独审批。这不扩大用户授权：只读任务不得修改状态，允许使用 `bash` 也不意味着可以超出任务范围。这些限制不是操作系统沙箱。
+表中列的是模型可调用的工具，不是底层 RPC 方法。前台 Alfred 可用 `ls` 列出工作区目录项，用 `find_exact` 按区分大小写的完整文件名查找文件，用 `read({path})` 读取工作区相对路径所指向的单个 UTF-8 文本文件（最多前 16 KiB），并用 `bash({command, timeout?})` 执行 Shell 命令。`ls`、`find_exact`、`read` 不跟随工作区内的符号链接，结果截断时会注明；`bash` 是 Pi 1.8 的原生 Shell 工具，支持标准 `command` 和可选 `timeout` 参数。Alfred 默认只读，可直接针对环境或局部代码做检查以澄清问题、制定计划或精确委派；较广调查、实质实现和验证默认委派，不重复可靠证据。直接写入必须同时有用户明确授权和具体计划，且不超出授权。讨论、评估、只读调查或计划本身都不是写入许可。专用工作区工具的长度和符号链接限制不适用于原生 bash；只读默认值是行为策略，不是技术沙箱。详见 [Pi 扩展说明](extensions/README.md)。Pi 的手动 `!` 命令仍由用户控制，不是 Alfred 的工具。扩展校验委派目标，并按角色注册或启用工具；引擎只执行通用的连接类型、任务归属与代次检查，不校验业务角色路由。按下文方式启动时，Pi 使用 `--no-approve`，不逐次弹出工具审批；委派给 `deep-worker` 也无需单独审批。这不扩大用户授权：只读任务不得修改状态，允许使用 `bash` 也不意味着可以超出任务范围。这些限制不是操作系统沙箱。
 
 每个角色的系统提示词存放在 [`prompts/`](prompts/) 的 `<角色 ID>.md` 中。扩展在会话启动时从自身目录的上一级读取对应文件；部署时请保留 `extensions/` 与 `prompts/` 的相对位置。提示词缺失或为空时，角色会话启动失败。
 
@@ -72,7 +72,7 @@ DOKANA_ENGINE="$PWD/target/debug/dokana-engine" \
 
 底层 RPC 的 `delegate` 接收 `request_id`、`spec: {identity, model, thinking}`、`prompt` 和可选的 `task_id`，不接收业务 `role` 作为委派目标。`identity` 对 Rust 是不透明标识。前端委派还须提供 `anchor` 和 `anchors`，均由扩展根据 Pi 历史生成，不由模型提供。
 
-前端还通过 RPC 调用 `task_status`、`cancel`、`poll` 和 `ack`。不传 `task_id` 时，前台的 `task_status` 返回 `{running_count,pending_events,tasks:[{task_id,status,...}]}`，只列出锚点位于当前 Pi 分支上的顶层任务；传入 `task_id` 时也只能查询当前分支可见的任务。工作进程凭据与连接绑定，工作进程的 RPC 状态查询仅限其直接子任务，不代表模型有状态查询工具。状态查询不包含结果、锚点或代次；结果通过 `poll` 或 `wait` 交付。
+前端还通过 RPC 调用 `task_status`、`cancel`、`poll` 和 `ack`。不传 `task_id` 时，前台的 `task_status` 返回 `{running_count,pending_events,tasks:[{task_id,status,accepting_messages,...}]}`，只列出锚点位于当前 Pi 分支上的顶层任务；传入 `task_id` 时也只能查询当前分支可见的任务。工作进程凭据与连接绑定，工作进程的 RPC 状态查询仅限其直接子任务，不代表模型有状态查询工具。单查和列表的每项都有 `accepting_messages`：仅在任务为 running 且对应代次的实时接收窗口开放时为 true。这是查询瞬间的观察，不预留容量；发送仍检查归属、分支、代次、窗口和容量，随后可能返回 `not_sent`。状态查询不包含结果、锚点或代次；结果通过 `poll` 或 `wait` 交付。
 
 ## 向运行中的专员发消息
 

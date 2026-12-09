@@ -250,6 +250,14 @@ impl Receipt {
     }
 }
 impl Registry {
+    // Only called for authorized DB rows. Capacity is not part of this snapshot.
+    pub fn receiving(&self, id: &str, generation: i64) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|(epoch, tx)| epoch.generation == generation && !tx.is_closed())
+    }
     pub fn revoke(&self, task: &str) {
         self.0.lock().unwrap().remove(task);
     }

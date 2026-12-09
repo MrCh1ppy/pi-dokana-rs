@@ -1,3 +1,4 @@
+use crate::live::Registry;
 use anyhow::{anyhow, ensure, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,7 @@ pub(crate) fn db_call_with_session_check(
     p: &Value,
     check_session: &dyn Fn(&str) -> Result<String>,
 ) -> Result<Value> {
-    store_call(db, method, p, check_session, &|_| {})
+    store_call(db, method, p, check_session, &Registry::default())
 }
 
 pub(crate) fn store_call(
@@ -24,20 +25,20 @@ pub(crate) fn store_call(
     method: &str,
     p: &Value,
     check_session: &dyn Fn(&str) -> Result<String>,
-    revoke: &dyn Fn(&str),
+    live: &Registry,
 ) -> Result<Value> {
     match method {
-        "authorized_call" => authorized_call(db, p, check_session, revoke),
+        "authorized_call" => authorized_call(db, p, check_session, live),
         "start_task" => start_task(db, p),
         "validate_worker" => validate_worker(db, p),
         "task_runtime" => task_runtime(db, p),
-        "task_status" => task_status(db, p),
+        "task_status" => task_status(db, p, live),
         "finish" => finish(db, p),
         "poll" => poll(db, p),
         "ack" => ack(db, p),
-        "wait" => wait(db, p, revoke),
+        "wait" => wait(db, p, &|id| live.revoke(id)),
         "settled" => settled(db, p),
-        "cancel" => cancel(db, p, revoke),
+        "cancel" => cancel(db, p, &|id| live.revoke(id)),
         "recover" => recover(db),
         _ => Err(anyhow!("unknown method")),
     }
@@ -238,7 +239,7 @@ fn authorized_call(
     db: &mut Connection,
     p: &Value,
     check_session: &dyn Fn(&str) -> Result<String>,
-    revoke: &dyn Fn(&str),
+    live: &Registry,
 ) -> Result<Value> {
     let method = p["method"]
         .as_str()
@@ -334,7 +335,7 @@ fn authorized_call(
     if method == "poll" {
         params["roots_only"] = json!(true);
     }
-    store_call(db, method, &params, check_session, revoke)
+    store_call(db, method, &params, check_session, live)
 }
 
 fn start_task(db: &mut Connection, p: &Value) -> Result<Value> {
@@ -412,49 +413,60 @@ fn task_runtime(db: &Connection, p: &Value) -> Result<Value> {
     Ok(json!({"status":status,"wait_request_id":wait_request_id,"generation":generation}))
 }
 
-fn task_status(db: &Connection, p: &Value) -> Result<Value> {
+struct StatusRow {
+    id: String,
+    status: String,
+    generation: i64,
+}
+
+fn task_status(db: &Connection, p: &Value, live: &Registry) -> Result<Value> {
     if p.get("include_result").is_some() {
         return Err(anyhow!("task_status does not support include_result"));
     }
     let tx = db.unchecked_transaction()?;
     let worker = p["worker_id"].as_str();
-    let mut stmt = if worker.is_some() {
-        tx.prepare("SELECT id,status FROM tasks WHERE owner_worker_id=? ORDER BY rowid")?
-    } else if !p.get("anchors").is_some() && p["task_id"].is_string() {
-        tx.prepare("SELECT id,status FROM tasks WHERE id=? ORDER BY rowid")?
-    } else {
-        tx.prepare("SELECT id,status FROM tasks WHERE owner_worker_id IS NULL AND anchor IN (SELECT value FROM json_each(?)) ORDER BY rowid")?
-    };
     let anchors_value = p
         .get("anchors")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
     let anchors = serde_json::to_string(&anchors_value)?;
-    let rows = if let Some(worker) = worker {
-        stmt.query_map([worker], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-    } else if !p.get("anchors").is_some() && p["task_id"].is_string() {
-        stmt.query_map([p["task_id"].as_str().unwrap()], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
+    let (filter, arg) = if let Some(worker) = worker {
+        ("owner_worker_id=?", worker)
+    } else if let Some(id) = p["task_id"].as_str().filter(|_| p.get("anchors").is_none()) {
+        ("id=?", id)
     } else {
-        stmt.query_map([anchors.clone()], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
+        (
+            "owner_worker_id IS NULL AND anchor IN (SELECT value FROM json_each(?))",
+            anchors.as_str(),
+        )
     };
+    let mut stmt = tx.prepare(&format!(
+        "SELECT id,status,generation FROM tasks WHERE {filter} ORDER BY rowid"
+    ))?;
+    let rows = stmt
+        .query_map([arg], |r| {
+            Ok(StatusRow {
+                id: r.get(0)?,
+                status: r.get(1)?,
+                generation: r.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
     let requested = p["task_id"].as_str();
     let mut tasks = Vec::new();
-    for (id, status) in rows {
+    for StatusRow {
+        id,
+        status,
+        generation,
+    } in rows
+    {
         if requested.is_some_and(|wanted| wanted != id) {
             continue;
         }
-        let mut task = json!({"task_id":id,"status":status});
+        let accepting = status == "running" && live.receiving(&id, generation);
+        let mut task = json!({"task_id":id,"status":status,"accepting_messages":accepting});
         let unawaited = unawaited_children(&tx, &id)?;
         if !unawaited.is_empty() {
             task["unawaited"] = json!(unawaited);
