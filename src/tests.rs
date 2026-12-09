@@ -357,6 +357,9 @@ fn two_level_continuations_follow_parent_sessions_but_operations_use_the_current
     let a2 = task_id(&root);
     assert_eq!(start(&mut db, a2)["session_key"], a1);
     let a2_peer = Some((a2, 1));
+    // Sharing the parent's history permits an explicit continuation, not a
+    // retry of a request owned by the previous parent process's task.
+    assert!(delegate_checked(&mut db, a2_peer, delegation("b1", "b")).is_err());
     let b2_request = continuation(delegation("b2", "b"), b1);
     let other = delegate_checked(&mut db, None, frontend("other", "a", &[])).unwrap();
     let other_id = task_id(&other);

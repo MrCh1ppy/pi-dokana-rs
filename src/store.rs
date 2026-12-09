@@ -100,7 +100,7 @@ fn delegate(
         (None, Some(anchor), Some(anchors))
     };
     let existing = tx.query_row(
-        "SELECT id,session_key,owner_session_key,spec,resumed_from,anchor FROM tasks WHERE request_id=?",
+        "SELECT id,session_key,owner_worker_id,spec,resumed_from,anchor FROM tasks WHERE request_id=?",
         [req],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?)),
     )
@@ -108,7 +108,7 @@ fn delegate(
     if let Some((id, key, owner, saved_spec, predecessor, saved_anchor)) = existing {
         ensure!(key.is_some(), "request_id has no session mapping");
         ensure!(
-            owner == owner_session,
+            owner.as_deref() == owner_worker,
             "request_id belongs to another owner"
         );
         ensure!(
