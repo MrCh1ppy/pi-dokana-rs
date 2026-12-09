@@ -1575,7 +1575,7 @@ def history(binary, engine):
             # A fresh Alfred has the same identity but a different parent session.
             assert request["model"] == role_model("alfred"), request["model"]
             with observe(pi, worker=pid) as (rpc, _):
-                reject(rpc, "parent", "explorer", child_receipts[1]["task_id"], "source task belongs to another owner")
+                reject(rpc, "parent", "explorer", child_receipts[1]["task_id"], "source task is not visible to this owner")
             return ProviderError("deliberate failure for non-completed history test")
         if users[0] == children_[0]:
             assert request["model"] == role_model("explorer"), request["model"]
