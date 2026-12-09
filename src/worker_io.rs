@@ -146,3 +146,55 @@ impl Requests {
         Ok(item)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{pi::Event, pi_rpc::Reply};
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    #[tokio::test]
+    async fn invalidation_finishes_only_the_obsolete_partial_frame() {
+        let mut requests = Requests::default();
+        let (mut w, r) = tokio::io::duplex(1);
+        requests.probe(1).unwrap();
+        requests.write_chunk(&mut w).await.unwrap(); // only the first byte fits
+        requests.invalidate_probe();
+        assert!(requests.drained() && requests.writing());
+        let write = async {
+            while requests.writing() {
+                requests.write_chunk(&mut w).await.unwrap();
+            }
+            requests.probe(2).unwrap();
+            while requests.writing() {
+                requests.write_chunk(&mut w).await.unwrap();
+            }
+        };
+        let read = async {
+            let mut lines = BufReader::new(r).lines();
+            let mut ids = Vec::new();
+            for _ in 0..2 {
+                let frame: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(frame["type"], "get_state");
+                ids.push(frame["id"].clone());
+            }
+            ids
+        };
+        let (_, ids) = tokio::join!(write, read);
+        assert_ne!(ids[0], ids[1]);
+        let mut m = Messages::default();
+        assert!(matches!(
+            requests
+                .decode(&json!({"type":"response","id":ids[0]}).to_string(), &mut m)
+                .unwrap(),
+            Record::Event(Event::Other)
+        ));
+        let reply = json!({"type":"response","id":ids[1],"command":"get_state","success":true,"data":{"sessionId":"s","sessionFile":"f","isStreaming":false,"isCompacting":false,"pendingMessageCount":0}});
+        assert!(matches!(
+            requests.decode(&reply.to_string(), &mut m).unwrap(),
+            Record::Response(_, Request::Probe(2), Reply::State(_))
+        ));
+    }
+}

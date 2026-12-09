@@ -37,6 +37,26 @@ Successful `steer` and `follow_up` still return exactly `{task_id,rpc_id,disposi
 
 **Phase boundary.** Pure worker completion-state extraction, `accepting_messages`, Alfred tool policies and isolated package installation remain later phases.
 
+## M1.1 phase 3: per-worker completion proof
+
+The single worker actor passes accepted observations and an explicit `Instant` to `CompletionProof<C>` (`src/completion.rs`). `observe` records evidence, `advance` may request a probe, and `probe_reply` may hand back `Verified<C>` once. Facts are sampled for one transition rather than maintained as a second admission gate or ticket count. The outcome `C` is opaque: `pi.rs` still classifies the assistant tail and owns both successful stages and failed-tail diagnostics. No process, stream, SQL, native payload or clock read enters the proof.
+
+`Watching` has no candidate. A matching `Activation::settled_epoch` permits `Candidate {epoch,outcome}`; lagging settlement does not. `Activation` alone authenticates boundaries, pairs native start and attests the fence. Rejected callbacks do not affect proof. The actor seals admission, drains native inputs and successfully sends the fence ACK **before** confirming the fence. Probe issuance requires the prompt receipt, matching fenced epoch, drained inputs and a free writer. These last two facts differ: `Requests` may need to finish an obsolete partial probe frame without splicing a second JSON line into it.
+
+`advance` enters `Probing` **before** returning `IssueProbe(epoch)`: there is neither a probe without a candidate nor a second issue on repeated advance. A new accepted Active drops old proof; `Requests` separately retires the ticket. The adapter validates the matching response and session. Idle consumes the candidate once; busy discards it and enters `AwaitingActivity` (no outcome, auto-poll or synthetic prompt). `Verified` is not terminal: the actor still checks wait/resume or closes stdin, validates shutdown and successful process exit, and asks Store to finish the captured generation. Cancellation and stale generations remain Store decisions.
+
+`next_deadline` and `expired(now)` cover five logical obligations, using the existing five-second window:
+
+| Obligation | Arm | Clear or defer |
+| --- | --- | --- |
+| Start witness | `started` or accepted Active still awaiting paired start; lagging settlement | paired start or matching settlement; compaction cannot extend it |
+| Prompt ACK | accepted Active missing the prompt receipt | correlated `started`; silent preflight has no deadline |
+| Reconciliation | BeforeIdle, or settlement with native inputs outstanding | fence confirmation after successful ACK and drain; caller timeout does not clear tickets |
+| Probe | candidate issues probe | matching state reply or superseding activation |
+| Busy to activity | busy reply outside observed compaction | new activity/settlement; compaction start suspends and end re-arms, including compaction begun before busy |
+
+Expiry fails closed. There is no ordinary model/tool runtime limit. The actor schedules the wake. Frame writes (`worker_io`), caller receipt/authorization (`live`), lifecycle ACK (`protocol`), startup/shutdown (`worker`), and frontend socket timeout retain their own clocks.
+
 ## M1 protocol
 
 **Trust.** A frontend token identifies the trusted branch-attesting client for this daemon scope; Rust compares its attested anchor set to the persisted target anchor. Rust does not independently reconstruct the Pi branch graph. Worker credentials bind a process to its own task and generation. Transport IDs are not credentials.

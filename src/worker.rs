@@ -20,6 +20,7 @@ use tokio::{
 
 use crate::{
     activation::{Activation, Boundary},
+    completion::{Advance, CompletionProof, Facts, Notice, Verified},
     db_actor::Db,
     history,
     live::{Delivery, Inbox, Registry, DEADLINE},
@@ -27,6 +28,16 @@ use crate::{
     pi_rpc::{Record, Reply, Session},
     worker_io::{Request, Requests},
 };
+
+fn proof_facts(activity: &Activation, io: &Requests) -> Facts {
+    Facts {
+        epoch: activity.epoch,
+        awaiting_start: activity.awaiting_start(),
+        proven: activity.proven(),
+        inputs_drained: io.drained(),
+        writer_free: !io.writing(),
+    }
+}
 
 fn default_worker_bridge(engine: &Path) -> Result<PathBuf> {
     let dir = engine.parent().context("engine has no parent directory")?;
@@ -523,19 +534,10 @@ impl Supervisor {
         let mut command = Some(WorkerCommand::Prompt(prompt));
         let mut inbox: Option<Inbox> = None;
         let mut io = Requests::default();
-        let mut new_activity_deadline = None;
+        let mut proof = CompletionProof::new(DEADLINE);
         type Check = std::pin::Pin<Box<dyn std::future::Future<Output = Option<Delivery>> + Send>>;
         let mut checking: Option<Check> = None;
-        let mut fence_deadline = None;
-        let mut probe: Option<(u64, Instant)> = None;
-        let mut verified = false;
         let mut fence: Option<oneshot::Sender<Result<Option<u64>>>> = None;
-        let mut settlement = None;
-        let mut prompt_pending = false;
-        let mut prompt_reply_deadline = None;
-        let mut compacting = false;
-        let mut busy_transition = false;
-        let mut busy_deadline = None;
 
         loop {
             if let Some(next) = command.take() {
@@ -543,12 +545,8 @@ impl Supervisor {
                     WorkerCommand::Prompt(message) => {
                         activity.prompt()?;
                         run.messages.reset_observation();
-                        verified = false;
                         io.prompt(&message)?;
-                        // Prompt preparation (including extension hooks and model-backed
-                        // compaction) precedes `started`. Only bound the response once
-                        // an independent Active proves that preparation finished.
-                        prompt_pending = true;
+                        proof.observe(Notice::Prompt, proof_facts(&activity, &io), Instant::now());
                     }
                     WorkerCommand::InputBoundary {
                         generation,
@@ -573,18 +571,14 @@ impl Supervisor {
                             // ACK the hook first: Pi emits native agent_start only
                             // after it returns. Do not admit until stdout corroborates it.
                             inbox = None;
-                            settlement = None;
-                            verified = false;
                             checking = None;
                             io.seal();
                             io.invalidate_probe();
-                            probe = None;
-                            busy_transition = false;
-                            busy_deadline = None;
-                            new_activity_deadline.get_or_insert(Instant::now() + DEADLINE);
-                            if prompt_pending {
-                                prompt_reply_deadline.get_or_insert(Instant::now() + DEADLINE);
-                            }
+                            proof.observe(
+                                Notice::Active,
+                                proof_facts(&activity, &io),
+                                Instant::now(),
+                            );
                             ack.send(Ok(Some(activity.epoch)))
                                 .map_err(|_| anyhow!("Active waiter disconnected"))?;
                         } else {
@@ -594,7 +588,11 @@ impl Supervisor {
                             checking = None;
                             io.seal();
                             fence = Some(ack);
-                            fence_deadline = Some(Instant::now() + DEADLINE);
+                            proof.observe(
+                                Notice::BeforeIdle,
+                                proof_facts(&activity, &io),
+                                Instant::now(),
+                            );
                         }
                     }
                     WorkerCommand::Finish => return Ok(WorkerExit::Finish),
@@ -612,51 +610,23 @@ impl Supervisor {
                     ack.send(Ok(None))
                         .map_err(|_| anyhow!("fence waiter disconnected"))?;
                     activity.confirm_fence()?;
-                    fence_deadline = None;
+                    proof.observe(
+                        Notice::FenceConfirmed,
+                        proof_facts(&activity, &io),
+                        Instant::now(),
+                    );
                 }
             }
-            if settlement.is_some()
-                && io.drained()
-                && !io.writing()
-                && !prompt_pending
-                && probe.is_none()
-                && !verified
+            if let Advance::IssueProbe(epoch) =
+                proof.advance(proof_facts(&activity, &io), Instant::now())?
             {
-                ensure!(activity.proven(), "missing successful final input fence");
-                io.probe(activity.epoch)?;
-                probe = Some((activity.epoch, Instant::now() + DEADLINE));
+                io.probe(epoch)?;
             }
-            if settlement.is_some() && verified {
-                let (status, result) = settlement.take().unwrap();
-                activity.parked();
-                verified = false;
-                let value = self
-                    .settle_task(run, "completed", Value::Null, false)
-                    .await?;
-                match value["action"].as_str() {
-                    Some("wait" | "resume") => (),
-                    Some("stale") => return Ok(WorkerExit::Finish),
-                    Some("exit") => return Ok(WorkerExit::Settle { status, result }),
-                    _ => bail!("unexpected action from live Pi settlement"),
-                }
-            }
-            // Keep timed-out IDs until their late replies arrive. In particular,
-            // never resume a waiting worker with an old RPC still executing in Pi.
-            // The caller has its own deadline; this barrier only gates settlement.
-            // A caller's receipt deadline is not a reason to abort Pi at its
-            // actionable boundary. A late reply may still release queued work.
-            let expiry = fence_deadline
-                .into_iter()
-                .chain(new_activity_deadline)
-                .chain(busy_deadline)
-                .chain(prompt_reply_deadline)
-                .chain(probe.map(|p| p.1))
-                .min();
+            let expiry = proof.next_deadline();
             tokio::select! {
                 _ = async { lifecycle.as_mut().unwrap().changed().await }, if lifecycle.is_some() => bail!("worker lifecycle connection lost"),
                 _ = async { tokio::time::sleep_until(expiry.unwrap()).await }, if expiry.is_some() => {
-                    if new_activity_deadline.is_some_and(|d| d <= Instant::now()) { bail!("Pi activation start witness deadline exceeded"); }
-                    bail!("Pi prompt, final probe or input fence reconciliation deadline exceeded; unconfirmed delivery status unknown");
+                    if let Some(reason) = proof.expired(Instant::now()) { bail!(reason.message()); }
                 }
                 res=io.write_chunk(input),if io.writing()=>{res?;}
                 Some(delivery) = async { inbox.as_mut().unwrap().rx.recv().await }, if inbox.is_some() && !io.writing() && checking.is_none() => {
@@ -678,59 +648,45 @@ impl Supervisor {
                         let stderr = run.stderr.lock().await.join(" | ");
                         return Err(anyhow!("Pi worker {:?} RPC stdout closed (exit code {:?}); stderr: {}", run.pid, status, if stderr.is_empty() { "<empty>" } else { &stderr }));
                     };
-                    let event = match io.decode(&line, run.messages)? {
+                    let record = io.decode(&line, run.messages)?;
+                    let facts = proof_facts(&activity,&io);
+                    let now = Instant::now();
+                    let event = match record {
                         Record::Event(event) => event,
                         Record::Response(id, request, reply) => {
                             match (request, reply) {
-                            (Request::Input(delivery), Reply::Input(outcome)) => delivery.respond(&id, outcome),
-                            (Request::Prompt, Reply::Started) => {
-                                prompt_pending = false;
-                                prompt_reply_deadline = None;
-                                if activity.awaiting_start() { new_activity_deadline.get_or_insert(Instant::now() + DEADLINE); }
-                            },
-                            (Request::Probe(epoch), Reply::State(state)) => {
-                                probe = None;
-                                if settlement.is_some() && epoch == activity.epoch {
-                                    if state.idle_for(session)? && activity.proven() {
-                                        verified = true;
-                                    } else {
-                                        // The candidate is no longer final. A real Active cancels
-                                        // this transition deadline; don't limit the subsequent run.
-                                        settlement = None;
-                                        busy_transition = true;
-                                        busy_deadline = (!compacting).then(|| Instant::now() + DEADLINE);
-                                    }
+                                (Request::Input(delivery), Reply::Input(outcome)) => delivery.respond(&id, outcome),
+                                (Request::Prompt, Reply::Started) => proof.observe(Notice::StartedReply, facts, now),
+                                (Request::Probe(epoch), Reply::State(state)) => {
+                                    if !proof.expects_probe(epoch, facts) { continue; }
+                                    let idle = state.idle_for(session)?;
+                                    let Some(verified) = proof.probe_reply(epoch, idle, facts, now) else { continue; };
+                                    if let Some(exit) = self.handoff(run, &mut activity, verified).await? { return Ok(exit); }
                                 }
-                            }
-                            _ => bail!("inconsistent Pi RPC metadata"),
+                                _ => bail!("inconsistent Pi RPC metadata"),
                             }
                             continue;
                         }
                     };
                     match event {
-                        Event::CompactionStarted => {
-                            compacting = true;
-                            busy_deadline = None;
-                        }
-                        Event::CompactionEnded => {
-                            compacting = false;
-                            if busy_transition { busy_deadline = Some(Instant::now() + DEADLINE); }
-                        }
+                        Event::CompactionStarted => proof.observe(Notice::Compaction(true), facts, now),
+                        Event::CompactionEnded => proof.observe(Notice::Compaction(false), facts, now),
                         Event::AgentStarted => {
                             activity.observed_start()?;
                             if activity.admitting() { inbox=Some(self.live.open(run.id,run.generation,activity.epoch)); }
-                            if !activity.awaiting_start() { new_activity_deadline=None; }
-                            settlement=None;
-                            verified=false;
+                            proof.observe(Notice::NativeStart, proof_facts(&activity,&io), now);
                         }
                         Event::Settled => {
-                            if activity.settled_epoch()?.is_none(){new_activity_deadline.get_or_insert(Instant::now()+DEADLINE);continue;}
+                            if activity.settled_epoch()?.is_none() {
+                                proof.observe(Notice::LaggingSettlement, facts, now);
+                                continue;
+                            }
                             inbox = None;
                             checking=None;
-                            io.seal();new_activity_deadline=None;
-                            if !io.drained() && fence_deadline.is_none(){fence_deadline=Some(Instant::now()+DEADLINE);}
+                            io.seal();
                             let diagnostic = run.stderr.lock().await.clone();
-                            settlement = Some(run.messages.result(run.id, run.generation, run.pid, &diagnostic));
+                            let outcome = run.messages.result(run.id, run.generation, run.pid, &diagnostic);
+                            proof.observe(Notice::Settled(outcome), proof_facts(&activity,&io), now);
                         }
                         Event::Other => (),
                     }
@@ -740,6 +696,30 @@ impl Supervisor {
                     None => return Err(anyhow!("worker runtime was disconnected")),
                 }
             }
+        }
+    }
+
+    // A verified native boundary permits a store decision, not terminal publication.
+    async fn handoff(
+        &self,
+        run: &WorkerRun<'_>,
+        activity: &mut Activation,
+        verified: Verified<(String, Value)>,
+    ) -> Result<Option<WorkerExit>> {
+        ensure!(
+            verified.epoch == activity.epoch,
+            "obsolete verified settlement"
+        );
+        activity.parked();
+        let value = self
+            .settle_task(run, "completed", Value::Null, false)
+            .await?;
+        let (status, result) = verified.outcome;
+        match value["action"].as_str() {
+            Some("wait" | "resume") => Ok(None),
+            Some("stale") => Ok(Some(WorkerExit::Finish)),
+            Some("exit") => Ok(Some(WorkerExit::Settle { status, result })),
+            _ => bail!("unexpected action from live Pi settlement"),
         }
     }
 

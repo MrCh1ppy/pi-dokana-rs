@@ -2,6 +2,7 @@ use anyhow::{anyhow, Result};
 use std::{env, path::PathBuf};
 
 mod activation;
+mod completion;
 mod daemon;
 mod db_actor;
 mod history;
