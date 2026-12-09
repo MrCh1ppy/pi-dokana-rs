@@ -313,7 +313,13 @@ fn frontend_continuation_is_head_and_branch_bound_and_replays_after_head_moves()
     .unwrap();
     assert_eq!(start(&mut db, task_id(&third))["session_key"], id);
 
-    // Replay only returns the already allocated turn, even if the current head or file changed.
+    // Knowing the request and its creation anchor is not branch attestation.
+    assert!(rpc(&mut db, None, "delegate", next.clone())
+        .unwrap_err()
+        .to_string()
+        .contains("not visible"));
+    next["anchors"] = json!(["next"]);
+    // Neither the predecessor nor the newer head needs to be visible for replay.
     assert_eq!(
         rpc(&mut db, None, "delegate", next.clone()).unwrap(),
         json!({"task_id":second_id,"session_id":id,"request_id":"next","created":false})
@@ -325,6 +331,36 @@ fn frontend_continuation_is_head_and_branch_bound_and_replays_after_head_moves()
             .unwrap(),
         3
     );
+}
+
+#[test]
+fn hidden_legacy_sources_are_indistinguishable_from_missing_in_every_state() {
+    let mut db = db();
+    let pg = started(&mut db, "unrelated-parent", "u", None);
+    let first = delegate_checked(&mut db, None, frontend("first", "opaque", &["first"])).unwrap();
+    let source = task_id(&first);
+    for (peer, params) in [
+        (None, frontend("try", "opaque", &["elsewhere"])),
+        (Some(("unrelated-parent", pg)), delegation("try", "opaque")),
+    ] {
+        let missing = delegate_checked(&mut db, peer, continuation(params.clone(), "missing"))
+            .unwrap_err()
+            .to_string();
+        for state in [
+            "queued",
+            "running",
+            "waiting",
+            "completed",
+            "cancelled",
+            "needs_review",
+        ] {
+            db.execute("UPDATE tasks SET status=? WHERE id=?", [state, source])
+                .unwrap();
+            let error =
+                delegate_checked(&mut db, peer, continuation(params.clone(), source)).unwrap_err();
+            assert_eq!(error.to_string(), missing);
+        }
+    }
 }
 
 #[test]
@@ -400,7 +436,7 @@ fn session_addressing_serializes_competitors_and_replays_without_preflight() {
         json!({"sessions":[]})
     );
     let request = |req| {
-        let mut p = frontend(req, "opaque", &["one"]);
+        let mut p = frontend(req, "opaque", &["one", req]);
         p["session_id"] = json!(key);
         p
     };
@@ -438,7 +474,7 @@ fn session_addressing_serializes_competitors_and_replays_without_preflight() {
     assert_eq!(current["sessions"][0]["active_task_id"], second["task_id"]);
     assert_eq!(current["sessions"][0]["status"], "queued");
     let mut p = request("third");
-    p["anchors"] = json!([req]);
+    p["anchors"] = json!([req, "third"]);
     assert!(delegate_checked(&mut db, None, p.clone())
         .unwrap_err()
         .to_string()
@@ -446,6 +482,12 @@ fn session_addressing_serializes_competitors_and_replays_without_preflight() {
     start(&mut db, task_id(&second));
     settle_after_exit(&mut db, task_id(&second), 1);
     delegate_checked(&mut db, None, p).unwrap();
+    let mut invisible_replay = request(req);
+    invisible_replay["anchors"] = json!(["one"]);
+    assert!(rpc(&mut db, None, "delegate", invisible_replay)
+        .unwrap_err()
+        .to_string()
+        .contains("not visible"));
     let replay = rpc(&mut db, None, "delegate", request(req)).unwrap();
     assert_eq!(
         replay,
@@ -515,7 +557,7 @@ fn two_level_continuations_follow_parent_sessions_but_operations_use_the_current
         delegate_checked(&mut db, Some((other_id, 1)), b2_request.clone())
             .unwrap_err()
             .to_string()
-            .contains("another owner")
+            .contains("not visible to this owner")
     );
     assert!(delegate_checked(
         &mut db,

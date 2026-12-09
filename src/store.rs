@@ -124,11 +124,19 @@ fn delegate(
     if let Some((id, key, owner, saved_spec, predecessor, saved_anchor, saved_mode, saved_prompt)) =
         existing
     {
-        ensure!(key.is_some(), "request_id has no session mapping");
         ensure!(
             owner.as_deref() == owner_worker,
             "request_id belongs to another owner"
         );
+        if let Some(anchors) = anchors {
+            ensure!(
+                saved_anchor
+                    .as_ref()
+                    .is_some_and(|a| anchors.iter().any(|v| v == a)),
+                "request_id is not visible on this branch"
+            );
+        }
+        ensure!(key.is_some(), "request_id has no session mapping");
         ensure!(
             saved_mode
                 .as_deref()
@@ -149,41 +157,24 @@ fn delegate(
         );
         return Ok(json!({"task_id":id,"session_id":key,"request_id":req,"created":false}));
     }
-    // Resolve only after receipt lookup. Filter the global head, never an older branch.
-    let head: Option<String> = if let Some(key) = session {
-        Some(tx.query_row(
-            "SELECT id FROM (SELECT * FROM tasks WHERE session_key=?1 ORDER BY rowid DESC LIMIT 1)
-             WHERE owner_session_key IS ?2 AND (?2 IS NOT NULL OR (owner_worker_id IS NULL AND anchor IN (SELECT value FROM json_each(?3))))",
-            params![key, owner_session, serde_json::to_string(&anchors)?], |r| r.get(0),
-        ).optional()?.ok_or_else(|| anyhow!("session not visible"))?)
-    } else {
-        None
-    };
-    let source = source.or(head.as_deref());
     let id = hex::encode(Sha256::digest(req.as_bytes()));
-    let (key, fingerprint) = if let Some(source) = source {
-        let row = tx
-            .query_row(
-                "SELECT session_key,owner_session_key,spec,status,anchor FROM tasks WHERE id=?",
-                [source],
-                |r| {
-                    Ok((
-                        r.get::<_, Option<String>>(0)?,
-                        r.get::<_, Option<String>>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                    ))
-                },
-            )
-            .optional()?
-            .ok_or_else(|| anyhow!("source task not found"))?;
-        let (key, owner, saved_spec, status, old_anchor) = row;
+    let (key, fingerprint, predecessor) = if source.is_some() || session.is_some() {
+        // Select the requested legacy task or the *global* session head. Only
+        // return its state if the authenticated owner and branch can see it.
+        let not_visible = match (session, owner_worker) {
+            (Some(_), _) => "session not visible",
+            (None, None) => "source task is not visible on this branch",
+            (None, Some(_)) => "source task is not visible to this owner",
+        };
+        let (source, key, saved_spec, status): (String, Option<String>, Option<String>, String) = tx.query_row(
+            "SELECT id,session_key,spec,status FROM tasks
+             WHERE id=COALESCE(?1,(SELECT id FROM tasks WHERE session_key=?2 ORDER BY rowid DESC LIMIT 1))
+             AND owner_session_key IS ?3 AND (?3 IS NOT NULL OR
+               (owner_worker_id IS NULL AND anchor IN (SELECT value FROM json_each(?4))))",
+            params![source, session, owner_session, serde_json::to_string(&anchors)?],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).optional()?.ok_or_else(|| anyhow!(not_visible))?;
         let key = key.ok_or_else(|| anyhow!("source task has no session mapping"))?;
-        ensure!(
-            owner == owner_session,
-            "source task belongs to another owner"
-        );
         ensure!(
             status == "completed",
             "source task is not completed: {status}"
@@ -201,21 +192,15 @@ fn delegate(
             saved.identity == spec.identity,
             "source task has a different identity"
         );
-        if let Some(anchors) = anchors {
-            ensure!(
-                old_anchor.is_some_and(|old| anchors.iter().any(|a| a.as_str() == Some(&old))),
-                "source task is not visible on this branch"
-            );
-        }
         ensure!(!session_busy(tx, &key)?, "session has an active task");
         let fingerprint = check_session(&key)?;
-        (key, Some(fingerprint))
+        (key, Some(fingerprint), Some(source))
     } else {
-        (id.clone(), None)
+        (id.clone(), None, None)
     };
     tx.execute(
         "INSERT INTO tasks(id,request_id,prompt,status,anchor,owner_worker_id,session_key,owner_session_key,spec,resumed_from,session_file,delegate_selector) VALUES(?,?,?,'queued',?,?,?,?,?,?,?,?)",
-        params![id, req, prompt, anchor, owner_worker, key, owner_session, serde_json::to_string(&spec)?, source, fingerprint, mode],
+        params![id, req, prompt, anchor, owner_worker, key, owner_session, serde_json::to_string(&spec)?, predecessor, fingerprint, mode],
     )?;
     Ok(json!({"task_id":id,"session_id":key,"request_id":req,"created":true}))
 }
