@@ -86,7 +86,11 @@ def ordinary(binary, pkg, engine):
             gate.started(pi)
             with e2e.observe(pi) as (rpc, daemon):
                 assert Path(f"/proc/{daemon}/exe").resolve() == engine
-                assert rpc("task_status", task_id=task)["accepting_messages"] is True
+                e2e.until(
+                    "installed worker accepting messages",
+                    lambda: rpc("task_status", task_id=task)["accepting_messages"] is True or None,
+                    pi.diagnostics,
+                )
                 gate.release.set()
                 pi.delivery(gate.marker, task)
                 pi.assistant("e2e foreground consumed result")
@@ -146,15 +150,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--pi",
-        type=Path,
-        default=Path.home() / ".pi/agent/install/releases/1.8.0/node_modules/.bin/pi",
+        default="pi",
+        help="Pi 1.8.0 executable (default: resolve pi on PATH without running it)",
     )
     parser.add_argument(
         "--keep", action="store_true", help="retain isolated build and tarball"
     )
     args = parser.parse_args()
-    binary = str(args.pi.resolve(strict=True))
-    assert subprocess.check_output([binary, "--version"], text=True).strip() == "1.8.0"
+    binary = e2e.resolve_pi(args.pi)
     if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER failed")
     root = Path(tempfile.mkdtemp(prefix="dokana-m11-pkg.", dir="/tmp"))

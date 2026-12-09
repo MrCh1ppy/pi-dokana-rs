@@ -9,12 +9,9 @@ import signal
 import socket
 import sqlite3
 import struct
-import sys
 from threading import Event, Thread
 import time
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
 import run
 
 
@@ -121,9 +118,7 @@ def main():
         raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER failed")
     binary = os.environ.get("PI_CLI", "pi")
     engine = Path(os.environ.get("DOKANA_ENGINE", run.REPO / "target/debug/dokana-engine")).resolve()
-    binary = str(Path(run.shutil.which(binary) or binary).resolve())
-    version = run.subprocess.check_output([binary, "--version"], text=True, timeout=10).strip()
-    assert version.startswith("1.8."), version
+    binary = run.resolve_pi(binary)
     if not engine.is_file():
         raise SystemExit(f"engine not found: {engine}")
 

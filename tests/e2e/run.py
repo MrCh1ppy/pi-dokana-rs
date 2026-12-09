@@ -308,6 +308,21 @@ class Pi:
             reap_descendants()
 
 
+def resolve_pi(executable):
+    """Resolve without running Pi; bypass the managed shell launcher's root export."""
+    found = shutil.which(str(executable))
+    if not found:
+        raise FileNotFoundError(f"Pi executable not found: {executable}")
+    binary = Path(found).resolve(strict=True)
+    install = binary.parent.parent / "install"
+    if binary.name == "pi" and (install / "current-version").is_file():
+        version = (install / "current-version").read_text().strip()
+        if not version or Path(version).name != version or version in (".", ".."):
+            raise ValueError("invalid managed Pi version")
+        binary = (install / "releases" / version / "node_modules/.bin/pi").resolve(strict=True)
+    return str(binary)
+
+
 @contextmanager
 def launch(binary, reply, extensions, engine=None, *, plugin=False, bridge=None, package=None):
     def checked_reply(request, port):
@@ -359,6 +374,11 @@ def launch(binary, reply, extensions, engine=None, *, plugin=False, bridge=None,
         if package:
             assert engine == package / 'bin/dokana-engine'
             env['DOKANA_WORKER_EXTENSION'] = str(package / 'extensions/worker-bridge.ts')
+        # Even --version performs managed-install cleanup and opens settings in Pi 1.8.
+        version = subprocess.check_output([binary, '--version'], cwd=root/'cwd', env=env,
+                                          text=True, timeout=10).strip()
+        assert version == '1.8.0' if package else version.startswith('1.8.'), version
+        if package:
             settings = root / 'cwd/.pi/settings.json'
             subprocess.run([binary, 'install', '-l', '--approve', package], cwd=root/'cwd', env=env, check=True, timeout=20)
             sources = json.loads(settings.read_text())['packages']
@@ -1878,13 +1898,7 @@ def main():
     parser.add_argument("--pi", default=os.environ.get("PI_CLI", "pi"))
     parser.add_argument("--engine", type=Path, default=REPO / "target/debug/dokana-engine")
     args = parser.parse_args()
-    binary = shutil.which(args.pi)
-    if not binary:
-        parser.error(f"Pi executable not found: {args.pi}")
-    binary = str(Path(binary).resolve())
-    version = subprocess.check_output([binary, "--version"], text=True, timeout=10).strip()
-    if not version.startswith("1.8."):
-        parser.error(f"expected Pi 1.8.x, found {version!r}")
+    binary = resolve_pi(args.pi)
     if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
         raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER failed")
 
