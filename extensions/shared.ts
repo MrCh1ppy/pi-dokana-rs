@@ -1,4 +1,5 @@
 import { closeSync, fsyncSync, openSync, readFileSync } from "node:fs";
+import { DeliveryError, failureData, interrupted, isLive, remoteFailure, successReceipt, type FailureDetails } from './live-receipt.ts';
 import { createConnection, type Socket } from "node:net";
 import { createInterface } from "node:readline";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -137,10 +138,16 @@ export type Peer = { socket: string; token: string } & (
 );
 type Params = Record<string, unknown>;
 type Pending = { resolve(value: unknown): void; reject(reason: Error): void };
-class RemoteError extends Error {}
+class RemoteError extends Error {
+  readonly data?: FailureDetails;
+  constructor(error: Record<string, unknown> | undefined) {
+    super(typeof error?.message === 'string' ? error.message : 'RPC failed');
+    if (error?.code === -32000 && typeof error.message === 'string') this.data = failureData(error.data);
+  }
+}
 const TIMEOUT = 10_000;
 
-function connect({ socket: path, ...hello }: Peer) {
+function connect({ socket: path, ...hello }: Peer, timeoutMs: number) {
   const socket: Socket = createConnection(path);
   socket.unref();
   const lines = createInterface({ input: socket, crlfDelay: Infinity });
@@ -165,7 +172,8 @@ function connect({ socket: path, ...hello }: Peer) {
       const request = pending.get(response.id);
       if (!request) return;
       if (Object.hasOwn(response, "error")) {
-        request.reject(new RemoteError(`Dokana: ${object(response.error)?.message ?? "RPC failed"}`));
+        if (Object.hasOwn(response, 'result')) throw new Error('Ambiguous JSON-RPC reply');
+        request.reject(new RemoteError(object(response.error)));
       } else if (Object.hasOwn(response, "result")) request.resolve(response.result);
       else throw new Error("Missing JSON-RPC result");
     } catch (error) { close(new Error(`Dokana: ${error}`)); }
@@ -175,7 +183,7 @@ function connect({ socket: path, ...hello }: Peer) {
     if (failure) throw failure;
     const id = ++next;
     const frame = JSON.stringify({ jsonrpc: "2.0", id, method, params });
-    const timer = setTimeout(() => close(new Error(`Dokana: ${method} timed out`)), TIMEOUT);
+    const timer = setTimeout(() => close(new Error(`Dokana: ${method} timed out`)), timeoutMs);
     try {
       return await new Promise((resolve, reject) => {
         pending.set(id, { resolve, reject });
@@ -190,7 +198,7 @@ function connect({ socket: path, ...hello }: Peer) {
   return { send, close, ready: send("hello", hello) };
 }
 
-export function engineClient(discover: () => Peer | Promise<Peer>) {
+export function engineClient(discover: () => Peer | Promise<Peer>, timeoutMs = TIMEOUT) {
   let closed = false;
   let connection: Promise<ReturnType<typeof connect>> | undefined;
 
@@ -201,25 +209,30 @@ export function engineClient(discover: () => Peer | Promise<Peer>) {
       const once = !["delegate", "wait", "task_status", "poll", "ack", "cancel"].includes(method);
       let possiblyWritten = false;
       for (let attempt = 0; ; attempt++) {
+        if (isLive(method) && (closed || signal?.aborted)) throw interrupted(params.task_id, false);
         signal?.throwIfAborted();
         if (closed) throw new Error(once ? "Dokana: message not sent: client closed" : "Dokana: client closed");
         const opening = connection ??= Promise.resolve().then(discover).then((peer) => {
           if (closed) throw new Error("Dokana: client closed");
-          const conn = connect(peer);
+          const conn = connect(peer, timeoutMs);
           return conn.ready.then(() => conn, (error) => { conn.close(); throw error; });
         });
         try {
           const conn = await opening;
           signal?.throwIfAborted();
-          return await conn.send(method, params, () => { possiblyWritten = true; });
+          const reply = await conn.send(method, params, () => { possiblyWritten = true; });
+          return isLive(method) ? successReceipt(params.task_id, reply) : reply;
         } catch (error) {
+          if (error instanceof DeliveryError) throw error;
           if (error instanceof RemoteError) {
             // A rejected hello must not poison the next call's connection.
             void opening.catch(() => { if (connection === opening) connection = undefined; });
+            if (isLive(method)) throw possiblyWritten ? remoteFailure(method, params.task_id, error.data, error.message) : interrupted(params.task_id, false);
             if (once && !possiblyWritten) throw new Error(`Dokana: message not sent: ${error.message}`);
-            throw error;
+            throw new Error(`Dokana: ${error.message}`);
           }
           if (connection === opening) connection = undefined;
+          if (isLive(method)) throw interrupted(params.task_id, possiblyWritten);
           if (once) throw new Error(`Dokana: ${possiblyWritten ? "delivery status unknown; do not retry" : "message not sent"}: ${error}`);
           signal?.throwIfAborted();
           if (attempt) throw error;

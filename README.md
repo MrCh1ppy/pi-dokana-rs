@@ -80,6 +80,8 @@ Alfred 的 `steer({task_id,message})` 用于修正当前工作：Pi 在本轮工
 
 回执 `{task_id,rpc_id,disposition}` 表示 Pi 已入队（`queued`）或输入处理器已处理（`handled`），**不表示模型已读、已执行或已完成**。最终结果仍通过原终态事件交付。引擎拒绝不可见、非活动、等待中和终态任务；Pi 显式拒绝时返回原因。`message not sent` 表示确定未发送；写入后超时或断连则是 `delivery status unknown`，**不要重试**，以免重复执行。不会自动唤醒、续接或重新委派；正常完成后如需继续，请走下述 `delegate` 续接流程。
 
+调用端无需解析错误文本：Pi 工具失败时读 `result.isError` 和 `result.details.delivery_status`；JSON-RPC 失败时读 `error.data.delivery_status`。两者的失败数据均为 `{delivery_status,task_id?,rpc_id?}`：`not_sent` 表示确定未写入，`refused` 表示 Pi 明确拒绝，`unknown` 表示可能已写入，此时不要重发，先查看任务结果或状态。例：`{"delivery_status":"refused","task_id":"T","rpc_id":"dokana-input-42"}`。`rpc_id` 只表示原生 Pi 输入请求 ID；前台断连时可能未知，不用外层请求 ID 代替。成功回执格式不变。
+
 ## 委派与会话续接
 
 Alfred 使用 `delegate({role, prompt, task_id?})` 委派给专员。委派回执表示任务已提交，不代表已完成；专员结果会作为后台消息送回对应的 Pi 分支，前台不调用 `wait`。省略 `task_id` 会为独立工作开启新会话；传入旧 `task_id` 则为原会话创建新一轮。旧 ID 必须是同一委派方会话下、同一角色会话的最新一轮，状态为 `completed` 且 Pi 工作进程已成功退出。前台只能续接当前 Pi 分支可见的任务；旧的委派式 Alfred 任务不能由前台续接，原任务及历史不迁移。

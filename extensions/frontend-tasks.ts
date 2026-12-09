@@ -1,3 +1,4 @@
+import { DeliveryError, interrupted } from './live-receipt.ts';
 import { resultText } from "./task-result.ts";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -80,7 +81,8 @@ type Front = {
   error?: string;
 };
 
-export function registerFrontendTasks(pi: ExtensionAPI, { specialistMessages = false } = {}) {
+export function registerFrontendTasks(pi: ExtensionAPI, { specialistMessages = false,
+  createClient = (ctx: ExtensionContext) => engineClient(() => discover(ctx)) } = {}) {
   let active: Front | undefined;
 
   function close() {
@@ -93,7 +95,7 @@ export function registerFrontendTasks(pi: ExtensionAPI, { specialistMessages = f
   function start(ctx: ExtensionContext) {
     close();
     if (!ctx.sessionManager.getSessionFile()) return;
-    const front: Front = { ctx, client: engineClient(() => discover(ctx)) };
+    const front: Front = { ctx, client: createClient(ctx) };
     active = front;
     front.timer = setInterval(() => void poll(front), 500);
     front.timer.unref();
@@ -214,12 +216,18 @@ export function registerFrontendTasks(pi: ExtensionAPI, { specialistMessages = f
         parameters: Type.Object({ task_id: Type.String({ minLength: 1 }), message: Type.String({ minLength: 1 }) },
           { additionalProperties: false }),
         async execute(_callId, input, signal, _update, ctx) {
-          const client = clientFor(ctx), { anchors } = branchTasks(ctx);
-          const task_id = text(input.task_id, "task_id"), message = text(input.message, "message");
-          // The engine distinguishes missing, foreign and sibling-branch targets.
-          signal?.throwIfAborted();
-          syncHistory(ctx);
-          return result(await client.call(name, { task_id, message, anchors: [...anchors] }, signal));
+          let submitted = false;
+          try {
+            const client = clientFor(ctx), { anchors } = branchTasks(ctx);
+            const task_id = text(input.task_id, "task_id"), message = text(input.message, "message");
+            signal?.throwIfAborted();
+            syncHistory(ctx);
+            submitted = true;
+            return result(await client.call(name, { task_id, message, anchors: [...anchors] }, signal));
+          } catch (error) {
+            const failure = error instanceof DeliveryError ? error : interrupted(input.task_id, submitted);
+            return { isError: true, content: [{ type: 'text' as const, text: failure.message }], details: failure.details };
+          }
         },
       });
     }

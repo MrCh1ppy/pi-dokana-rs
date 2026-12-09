@@ -49,6 +49,10 @@ Each integration case writes `[agents.<role>]` model and thinking settings to `$
 
 `cancel`, `recovery`, and `claim_window.py` use Linux pidfds (kernel 5.3+) to observe exact processes.
 
+### M1.1 phase 2 receipts
+
+`node --test extensions/tests/live-receipts.test.ts` exercises both registered tools through `engineClient` and a controlled Unix socket (only Pi's host schema constructors are stubbed). It checks `isError` plus `details`, frame counts, rejected hello/no connection, actual reply timeout, lost connection, malformed errors, late and reversed replies, and absence of payload/credential canaries. `live_transport.py` compares the real engine's `error.data` to the actual native IDs on the worker pipe. `lost-receipt` drops the frontend socket after the user frame and checks real Pi retains `details: {delivery_status:"unknown",task_id}` without inventing an ID. `steer-follow-up` still asserts the exact three-field success receipts; `branch` checks `not_sent`, and `plugin` checks ordinary Pi's unchanged tool selection.
+
 ### M1.1 P0 verification
 
 At `1900dfe` the strengthened `tests/e2e/run.py steer-follow-up` failed as intended: the delivered `details.result` was just `"e2e-result-message-one"`, missing `e2e-steered-result-one`. The assertion compares the exact event result and the provider-visible body, not merely the worker history. `hot-wait` now also checks a two-stage child wait receipt (raw details versus rendered content) and a parent response from before it parked. `history` checks a continued task returns only its own response despite the earlier answer being visible in the model context.

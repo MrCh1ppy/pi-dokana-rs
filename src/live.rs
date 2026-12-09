@@ -1,6 +1,6 @@
 //! Generation- and activation-bound capabilities. No native worker protocol here.
 use crate::db_actor::Db;
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -36,18 +36,55 @@ pub(crate) struct MessageReceipt {
     rpc_id: String,
     disposition: Disposition,
 }
-#[derive(Debug)]
-pub(crate) enum Failure {
-    NotSent(String),
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DeliveryStatus {
+    NotSent,
     Unknown,
-    Refused(String),
+    Refused,
+}
+#[derive(Debug, Serialize)]
+pub(crate) struct Failure {
+    delivery_status: DeliveryStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rpc_id: Option<String>,
+    #[serde(skip)]
+    reason: String,
+}
+impl Failure {
+    fn new(
+        delivery_status: DeliveryStatus,
+        task: &str,
+        rpc_id: Option<String>,
+        reason: String,
+    ) -> Self {
+        let task_id = (!task.is_empty()
+            && task.len() <= 128
+            && task
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c)))
+        .then(|| task.into());
+        Self {
+            delivery_status,
+            task_id,
+            rpc_id,
+            reason,
+        }
+    }
+    pub fn not_sent(task: &str, reason: impl ToString) -> Self {
+        Self::new(DeliveryStatus::NotSent, task, None, reason.to_string())
+    }
 }
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotSent(reason) => write!(f,"message not sent: {reason}"),
-            Self::Unknown => f.write_str("delivery status unknown: worker closed or timed out after write began; do not retry"),
-            Self::Refused(reason) => f.write_str(reason),
+        match self.delivery_status {
+            DeliveryStatus::NotSent => write!(f, "message not sent: {}", self.reason),
+            DeliveryStatus::Unknown => f.write_str(
+                "delivery status unknown; do not retry; check task result or status first",
+            ),
+            DeliveryStatus::Refused => f.write_str(&self.reason),
         }
     }
 }
@@ -79,22 +116,54 @@ impl Drop for Inbox {
         }
     }
 }
-#[derive(PartialEq)]
+#[derive(Default, PartialEq)]
 enum Phase {
+    #[default]
     Unsent,
     Written,
     Withdrawn,
+}
+#[derive(Default)]
+struct Progress {
+    phase: Phase,
+    rpc_id: Option<String>,
+}
+impl Progress {
+    fn interrupted(&mut self, task: &str) -> Failure {
+        let status = if self.phase == Phase::Written {
+            DeliveryStatus::Unknown
+        } else {
+            self.phase = Phase::Withdrawn;
+            DeliveryStatus::NotSent
+        };
+        Failure::new(
+            status,
+            task,
+            self.rpc_id.clone(),
+            "worker closed or timed out before write".into(),
+        )
+    }
 }
 pub(crate) struct Delivery {
     call: Value,
     pub kind: MessageKind,
     pub message: String,
     permit: Permit,
-    phase: Arc<Mutex<Phase>>,
+    progress: Arc<Mutex<Progress>>,
     reply: oneshot::Sender<DeliveryResult>,
     pub expires: Instant,
 }
 impl Delivery {
+    // Order ID allocation against receipt withdrawal. The adapter owns the ID format.
+    pub fn allocate_id(&self, allocate: impl FnOnce() -> String) -> Option<String> {
+        let mut p = self.progress.lock().unwrap();
+        if p.phase == Phase::Withdrawn {
+            return None;
+        }
+        let id = allocate();
+        p.rpc_id = Some(id.clone());
+        Some(id)
+    }
     pub async fn write_chunk<W: tokio::io::AsyncWrite + Unpin>(
         &self,
         input: &mut W,
@@ -102,13 +171,12 @@ impl Delivery {
     ) -> std::io::Result<usize> {
         use std::{future::poll_fn, pin::Pin, task::Poll};
         poll_fn(|cx| {
-            // Hold no lock across Pending. Revocation and first positive write
-            // are totally ordered, including a previously blocked pipe writer.
+            // Hold no lock across Pending. Revocation and first positive write are totally ordered.
             let map = self.permit.registry.0.lock().unwrap();
-            let mut phase = self.phase.lock().unwrap();
-            if *phase == Phase::Withdrawn
+            let mut p = self.progress.lock().unwrap();
+            if p.phase == Phase::Withdrawn
                 || Instant::now() >= self.expires
-                || (*phase == Phase::Unsent
+                || (p.phase == Phase::Unsent
                     && !map
                         .get(&self.permit.task)
                         .is_some_and(|e| e.0 == self.permit.epoch))
@@ -117,14 +185,13 @@ impl Delivery {
             }
             let written = Pin::new(&mut *input).poll_write(cx, bytes);
             if matches!(written,Poll::Ready(Ok(n)) if n>0) {
-                *phase = Phase::Written;
+                p.phase = Phase::Written;
             }
             written
         })
         .await
     }
-    /// Revalidate off the IO path. Dropping this future at a fence/cancel
-    /// immediately releases its still-unwritten receipt.
+    /// Dropping this future at a fence/cancel releases its still-unwritten receipt.
     pub async fn authorized(self, db: Db, generation: i64) -> Option<Self> {
         let permit = timeout_at(self.expires, db.call("authorized_call", self.call.clone()))
             .await
@@ -143,7 +210,13 @@ impl Delivery {
         }
     }
     pub fn not_sent(self, reason: impl std::fmt::Display) {
-        let _ = self.reply.send(Err(Failure::NotSent(reason.to_string())));
+        let failure = Failure::new(
+            DeliveryStatus::NotSent,
+            &self.permit.task,
+            self.progress.lock().unwrap().rpc_id.clone(),
+            reason.to_string(),
+        );
+        let _ = self.reply.send(Err(failure));
     }
     pub fn respond(self, id: &str, outcome: Outcome) {
         let result = match outcome {
@@ -152,13 +225,19 @@ impl Delivery {
                 rpc_id: id.into(),
                 disposition,
             }),
-            Outcome::Refused(reason) => Err(Failure::Refused(reason)),
+            Outcome::Refused(reason) => Err(Failure::new(
+                DeliveryStatus::Refused,
+                &self.permit.task,
+                Some(id.into()),
+                reason,
+            )),
         };
         let _ = self.reply.send(result);
     }
 }
 pub(crate) struct Receipt {
-    phase: Arc<Mutex<Phase>>,
+    task: String,
+    progress: Arc<Mutex<Progress>>,
     rx: oneshot::Receiver<DeliveryResult>,
     expires: Instant,
 }
@@ -166,16 +245,7 @@ impl Receipt {
     pub async fn wait(self) -> DeliveryResult {
         match timeout_at(self.expires, self.rx).await {
             Ok(Ok(r)) => r,
-            _ => {
-                let mut p = self.phase.lock().unwrap();
-                if *p == Phase::Unsent {
-                    *p = Phase::Withdrawn;
-                    return Err(Failure::NotSent(
-                        "worker closed or timed out before write".into(),
-                    ));
-                }
-                Err(Failure::Unknown)
-            }
+            _ => Err(self.progress.lock().unwrap().interrupted(&self.task)),
         }
     }
 }
@@ -199,45 +269,50 @@ impl Registry {
             rx,
         }
     }
-    pub async fn submit(&self, db: &Db, call: Value) -> Result<Receipt> {
+    pub async fn submit(&self, db: &Db, call: Value) -> Result<Receipt, Failure> {
         let id = call["params"]["task_id"].as_str().unwrap_or_default();
+        let not_sent = |reason: &str| Failure::not_sent(id, reason);
         let endpoint = self.0.lock().unwrap().get(id).cloned();
         let expires = Instant::now() + DEADLINE;
         let permit = timeout_at(expires, db.call("authorized_call", call.clone()))
             .await
-            .map_err(|_| anyhow!("message not sent: authorization timed out"))?
-            .map_err(|e| anyhow!("message not sent: {e}"))?;
+            .map_err(|_| not_sent("authorization timed out"))?
+            .map_err(|e| not_sent(&e.to_string()))?;
         let (epoch, tx) = endpoint.ok_or_else(|| {
-            anyhow!(
-                "message not sent: worker is not accepting messages (starting, settling or exited)"
-            )
+            not_sent("worker is not accepting messages (starting, settling or exited)")
         })?;
-        ensure!(
-            permit["generation"] == epoch.generation,
-            "message not sent: stale worker generation"
-        );
-        let kind = serde_json::from_value(call["method"].clone())?;
+        if permit["generation"] != epoch.generation {
+            return Err(not_sent("stale worker generation"));
+        }
+        let kind = serde_json::from_value(call["method"].clone())
+            .map_err(|_| not_sent("invalid message method"))?;
         let message = call["params"]["message"]
             .as_str()
-            .ok_or_else(|| anyhow!("message required"))?
+            .ok_or_else(|| not_sent("message required"))?
             .into();
+        let task = id.to_owned();
         let (reply, rx) = oneshot::channel();
-        let phase = Arc::new(Mutex::new(Phase::Unsent));
+        let progress = Arc::new(Mutex::new(Progress::default()));
         tx.try_send(Delivery {
             permit: Permit {
-                task: id.into(),
+                task: task.clone(),
                 epoch,
                 registry: self.clone(),
             },
             call,
             kind,
             message,
-            phase: phase.clone(),
+            progress: progress.clone(),
             reply,
             expires,
         })
-        .map_err(|_| anyhow!("message not sent: worker inbox closed or full"))?;
-        Ok(Receipt { phase, rx, expires })
+        .map_err(|_| Failure::not_sent(&task, "worker inbox closed or full"))?;
+        Ok(Receipt {
+            task,
+            progress,
+            rx,
+            expires,
+        })
     }
 }
 #[cfg(test)]
@@ -248,31 +323,32 @@ mod tests {
         let registry = Registry::default();
         let old = registry.open("t", 1, 1);
         let (reply, rx) = oneshot::channel();
-        let phase = Arc::new(Mutex::new(Phase::Unsent));
+        let progress = Arc::new(Mutex::new(Progress::default()));
         let msg = Delivery {
             permit: old.permit.clone(),
             kind: MessageKind::Steer,
-            message: "x".into(),
+            message: "PRIVATE".into(),
             call: Value::Null,
-            phase: phase.clone(),
+            progress: progress.clone(),
             reply,
             expires: Instant::now() + DEADLINE,
         };
+        msg.allocate_id(|| "native".into()).unwrap();
         let next = registry.open("t", 1, 2);
         drop(old);
         assert!(msg.write_chunk(&mut tokio::io::sink(), b"x").await.is_err());
         assert!(registry.0.lock().unwrap().contains_key("t"));
         let receipt = Receipt {
-            phase,
+            task: "t".into(),
+            progress,
             rx,
             expires: Instant::now(),
         };
-        assert!(receipt
-            .wait()
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("not sent"));
+        assert_eq!(
+            serde_json::json!(receipt.wait().await.unwrap_err()),
+            serde_json::json!({"delivery_status":"not_sent","task_id":"t","rpc_id":"native"})
+        );
+        assert!(msg.allocate_id(|| panic!("withdrawn")).is_none());
         drop(next);
     }
 }

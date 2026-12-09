@@ -144,6 +144,11 @@ def fake_pi():
 
 def exercise(root, listener, token, path):
     client = connect(path)
+    client.request(0, "steer", task_id="t", message="secret-canary")
+    assert client.recv()["error"]["data"] == {
+        "delivery_status": "not_sent",
+        "task_id": "t",
+    }
     client.call("hello", kind="frontend", token=token)
 
     def start(anchor):
@@ -164,11 +169,12 @@ def exercise(root, listener, token, path):
 
     a, ta = start("a")
     b, tb = start("b")
-    send(1, "steer", ta, "a")
+    private = "private message canary"
+    client.request(1, "steer", task_id=ta, message=private, anchors=["a"])
     send(2, "steer", ta, "a")
     send(3, "follow_up", tb, "b")
     one, two, three = a.recv(), a.recv(), b.recv()
-    assert [x["message"] for x in [one, two, three]] == ["1", "2", "3"]
+    assert [x["message"] for x in [one, two, three]] == [private, "2", "3"]
     assert len({x["id"] for x in [one, two, three]}) == 3
 
     def answer(pi, cmd, disposition):
@@ -250,17 +256,28 @@ def exercise(root, listener, token, path):
     # Stdout settlement may precede the final native receipt. No second settlement.
     settle(a)
     a.send(
-        type="response", command="steer", id=one["id"], success=False, error="bad input"
+        type="response",
+        command="steer",
+        id=one["id"],
+        success=False,
+        error=f"{private} {token} private-prompt-canary",
     )
     rejected = client.recv()
-    assert rejected["id"] == 1 and "bad input" in rejected["error"]["message"], rejected
+    assert rejected["id"] == 1 and rejected["error"] == {
+        "code": -32000,
+        "message": "Pi rejected steer: input refused",
+        "data": {"delivery_status": "refused", "task_id": ta, "rpc_id": one["id"]},
+    }
     pair = [a.recv(), a.recv()]
     assert any(
         item.get("fence_reply", {}).get("result") == {"ok": True} for item in pair
     ), pair
     final_probe = next(item for item in pair if item.get("type") == "get_state")
     send(4, "steer", ta, "a")
-    assert "not sent" in client.recv()["error"]["message"]
+    assert client.recv()["error"]["data"] == {
+        "delivery_status": "not_sent",
+        "task_id": ta,
+    }
     a.send(**probe(a, ta, cmd=final_probe))
     send(5, "follow_up", tb, "b")
     cmd = b.recv()
@@ -270,6 +287,11 @@ def exercise(root, listener, token, path):
     assert unknown["id"] == 5 and "status unknown" in unknown["error"]["message"], (
         unknown
     )
+    assert unknown["error"]["data"] == {
+        "delivery_status": "unknown",
+        "task_id": tb,
+        "rpc_id": cmd["id"],
+    }
     # The receipt timed out, but an accepted follow-up could still be in flight.
     # A boundary after that deadline must survive and wait for the late Pi reply.
     b.send(fence=True)
@@ -306,10 +328,16 @@ def exercise(root, listener, token, path):
     ), replies
     c, tc = start("c")
     send(8, "follow_up", tc, "c")
-    assert c.recv()["message"] == "8"
+    c_frame = c.recv()
+    assert c_frame["message"] == "8"
     c.send(exit=True)
     closed = client.recv()
     assert closed["id"] == 8 and "status unknown" in closed["error"]["message"], closed
+    assert closed["error"]["data"] == {
+        "delivery_status": "unknown",
+        "task_id": tc,
+        "rpc_id": c_frame["id"],
+    }
     d, td = start("d")
     end_run(d)
     d.send(fence=True)
@@ -335,7 +363,13 @@ def exercise(root, listener, token, path):
         receipts[201]["result"]["cancelled"]
         and "status unknown" in receipts[100]["error"]["message"]
     )
-    assert all("not sent" in receipts[i]["error"]["message"] for i in range(101, 201))
+    assert receipts[100]["error"]["data"]["delivery_status"] == "unknown"
+    assert receipts[100]["error"]["data"]["rpc_id"].startswith("dokana-input-")
+    assert all(
+        receipts[i]["error"]["data"]
+        == {"delivery_status": "not_sent", "task_id": pressure}
+        for i in range(101, 201)
+    )
     assert any("full" in receipts[i]["error"]["message"] for i in range(101, 201))
     # A fresh authenticated activation supersedes a read-only probe. Even a
     # malformed late reply to that obsolete ID must not settle/poison the new run.
@@ -413,7 +447,11 @@ def exercise(root, listener, token, path):
                     success=True,
                     data={"disposition": "invalid"},
                 )
-            assert "status unknown" in client.recv()["error"]["message"]
+            assert client.recv()["error"]["data"] == {
+                "delivery_status": "unknown",
+                "task_id": task,
+                "rpc_id": cmd["id"],
+            }
             continue
         if case in ("stage-error", "stage-abort", "missing-final"):
             turn(pi, "A")

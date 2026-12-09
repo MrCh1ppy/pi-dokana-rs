@@ -98,7 +98,10 @@ impl Requests {
         )
     }
     pub fn input(&mut self, d: Delivery) -> Result<()> {
-        let cmd = Command::Input(d.kind, &d.message).frame()?;
+        let Some(id) = d.allocate_id(Command::input_id) else {
+            return Ok(());
+        };
+        let cmd = Command::input_frame(d.kind, &d.message, id)?;
         let expires = d.expires;
         self.stage(cmd, Request::Input(d), expires)
     }

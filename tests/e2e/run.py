@@ -419,7 +419,7 @@ def observe(pi, worker=None):
         with sock.makefile("rwb") as stream:
             seq = 0
 
-            def rpc(method, *, error=None, **params):
+            def rpc(method, *, error=None, delivery_status='not_sent', **params):
                 nonlocal seq
                 seq += 1
                 if method == "task_status" and "task_id" in params and "anchors" not in params:
@@ -431,7 +431,15 @@ def observe(pi, worker=None):
                 envelope = json.loads(stream.readline())
                 assert envelope.get("jsonrpc") == "2.0" and envelope.get("id") == seq, envelope
                 if error is not None:
-                    assert "result" not in envelope and envelope.get("error") == {"code": -32000, "message": error}, envelope
+                    expected = {"code": -32000, "message": error}
+                    if method in ('steer', 'follow_up'):
+                        data = envelope['error']['data']
+                        if delivery_status == 'refused':
+                            assert data['rpc_id'].startswith('dokana-input-'), envelope
+                            expected['data'] = {'delivery_status':'refused', 'task_id': params['task_id'], 'rpc_id':data['rpc_id']}
+                        else:
+                            expected['data'] = {'delivery_status':'not_sent', 'task_id': params['task_id']}
+                    assert "result" not in envelope and envelope.get("error") == expected, envelope
                     return envelope["error"]
                 assert "result" in envelope and "error" not in envelope, envelope
                 return envelope["result"]
@@ -920,7 +928,7 @@ def fence_race(binary, engine):
             with observe(pi) as (rpc, _):
                 return rpc(method, task_id=task, message=message, anchors=[anchor], **kw)
         assert send('follow_up','handled once')['disposition']=='handled'
-        send('steer','/m1-fixture-command',error='Pi rejected steer: Extension command "/m1-fixture-command" cannot be queued. Use prompt() or execute the command when not streaming.')
+        send('steer','/m1-fixture-command',delivery_status='refused',error='Pi rejected steer: extension commands cannot be queued')
         with ThreadPoolExecutor(1) as pool:
             delayed=pool.submit(send,'follow_up',follow)
             until('real Pi input handler entered',lambda:True if (pi.cwd/'input-started').exists() else None, pi.diagnostics)
@@ -980,6 +988,7 @@ def lost_receipt(binary, engine):
                         start = pi.prompt(name)
                         event = pi.wait(name, lambda e: e.get('type') == 'tool_execution_end' and e.get('toolName') == name, start)
                         assert event['isError'] and 'delivery status unknown; do not retry' in text(event['result']), event
+                        assert event['result']['details'] == {'delivery_status':'unknown', 'task_id':'live-task'}, event
                         pi.settled(start)
                     assert seen == ['steer','follow_up'], seen
             finally:
@@ -1440,6 +1449,8 @@ def branch(binary, engine):
                     args["message"] = "must not reach the sibling branch"
                 event = branch_tool(name, **args)
                 assert event["isError"] and "task is not on this branch" in text(event["result"]), event
+                if name in ('steer', 'follow_up'):
+                    assert event['result']['details'] == {'delivery_status':'not_sent','task_id':owner_id}, event
                 print(f"{name} frontend sibling denial: {text(event['result'])}")
             with observe(pi) as (rpc, _):
                 start = len(pi.events)

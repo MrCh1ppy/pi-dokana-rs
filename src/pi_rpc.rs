@@ -30,7 +30,19 @@ pub(crate) enum Record<T> {
     Event(Event),
 }
 impl Command<'_> {
+    pub fn input_id() -> String {
+        Self::id("input")
+    }
+    pub fn input_frame(kind: MessageKind, message: &str, id: String) -> Result<(Ticket, Vec<u8>)> {
+        Command::Input(kind, message).encode(Some(id))
+    }
+    fn id(prefix: &str) -> String {
+        format!("dokana-{prefix}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+    }
     pub fn frame(self) -> Result<(Ticket, Vec<u8>)> {
+        self.encode(None)
+    }
+    fn encode(self, allocated: Option<String>) -> Result<(Ticket, Vec<u8>)> {
         let (method, text, prefix) = match self {
             Self::State => ("get_state", None, "state"),
             Self::Prompt(s) => ("prompt", Some(s), "prompt"),
@@ -43,7 +55,7 @@ impl Command<'_> {
                 "input",
             ),
         };
-        let id = format!("dokana-{prefix}-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        let id = allocated.unwrap_or_else(|| Self::id(prefix));
         let mut frame = json!({"id":id,"type":method});
         if let Some(text) = text {
             frame["message"] = json!(text);
@@ -94,11 +106,16 @@ impl<T> Correlator<T> {
         );
         let ok = r["success"].as_bool().context("invalid Pi success field")?;
         let reply = if !ok {
-            let reason = safe_error(r["error"].as_str().context("missing Pi rejection reason")?);
+            let reason = r["error"].as_str().context("missing Pi rejection reason")?;
             if matches!(method, "steer" | "follow_up") {
-                Reply::Input(Outcome::Refused(format!("Pi rejected {method}: {reason}")))
+                // Native errors can quote commands, credentials, or the entire prompt.
+                // Emit only fixed descriptions, never interpolate any native text.
+                let public = if reason.starts_with("Extension command \"") && reason.ends_with("\" cannot be queued. Use prompt() or execute the command when not streaming.") {
+                    "extension commands cannot be queued"
+                } else { "input refused" };
+                Reply::Input(Outcome::Refused(format!("Pi rejected {method}: {public}")))
             } else {
-                bail!("Pi rejected {method}: {reason}")
+                bail!("Pi rejected {method}: {}", safe_error(reason))
             }
         } else {
             match method {

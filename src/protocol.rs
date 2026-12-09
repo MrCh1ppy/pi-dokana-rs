@@ -14,9 +14,35 @@ use tokio::{net::unix::OwnedWriteHalf, sync::Mutex};
 
 use crate::{
     db_actor::Db,
+    live::Failure,
     worker::{worker_token, Supervisor},
 };
 
+#[derive(Serialize)]
+struct RpcError {
+    code: i32,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<Failure>,
+}
+impl From<String> for RpcError {
+    fn from(message: String) -> Self {
+        Self {
+            code: -32000,
+            message,
+            data: None,
+        }
+    }
+}
+impl From<Failure> for RpcError {
+    fn from(f: Failure) -> Self {
+        Self {
+            code: -32000,
+            message: f.to_string(),
+            data: Some(f),
+        }
+    }
+}
 #[derive(Serialize, Deserialize)]
 struct Request {
     jsonrpc: String,
@@ -48,6 +74,12 @@ pub(crate) async fn client(
             Err(_) => continue,
         };
         let p = req.params;
+        if !authorized && matches!(req.method.as_str(), "steer" | "follow_up") {
+            let failure =
+                Failure::not_sent(p["task_id"].as_str().unwrap_or_default(), "unauthorized");
+            write_reply(&w, req.id, Err(failure.into())).await?;
+            continue;
+        }
         let result = if !authorized {
             if req.method == "hello" && matches!(p["kind"].as_str(), Some("frontend" | "worker")) {
                 let valid = if p["kind"] == "worker" {
@@ -137,10 +169,10 @@ pub(crate) async fn client(
                                     })
                                     .map_err(|e| e.to_string())
                                 });
-                            let _ = write_reply(&w, req.id, r).await;
+                            let _ = write_reply(&w, req.id, r.map_err(Into::into)).await;
                         });
                     }
-                    Err(e) => write_reply(&w, req.id, Err(e)).await?,
+                    Err(e) => write_reply(&w, req.id, Err(e.into())).await?,
                 }
                 continue;
             }
@@ -151,15 +183,11 @@ pub(crate) async fn client(
                     Ok(receipt) => {
                         let w = w.clone();
                         tokio::spawn(async move {
-                            let result = receipt
-                                .wait()
-                                .await
-                                .map(|r| json!(r))
-                                .map_err(|e| e.to_string());
+                            let result = receipt.wait().await.map(|r| json!(r)).map_err(Into::into);
                             let _ = write_reply(&w, req.id, result).await;
                         });
                     }
-                    Err(e) => write_reply(&w, req.id, Err(e.to_string())).await?,
+                    Err(e) => write_reply(&w, req.id, Err(e.into())).await?,
                 }
                 continue;
             }
@@ -183,7 +211,7 @@ pub(crate) async fn client(
             }
             result
         };
-        write_reply(&w, req.id, result).await?;
+        write_reply(&w, req.id, result.map_err(Into::into)).await?;
     }
     Ok(())
 }
@@ -191,14 +219,32 @@ pub(crate) async fn client(
 async fn write_reply(
     w: &Mutex<OwnedWriteHalf>,
     id: Value,
-    result: Result<Value, String>,
+    result: Result<Value, RpcError>,
 ) -> Result<()> {
     let response = match result {
         Ok(v) => json!({"jsonrpc":"2.0","id":id,"result":v}),
-        Err(e) => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":e}}),
+        Err(e) => json!({"jsonrpc":"2.0","id":id,"error":e}),
     };
     let mut frame = serde_json::to_vec(&response)?;
     frame.push(b'\n');
     w.lock().await.write_all(&frame).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_and_legacy_errors_have_distinct_wire_shapes() {
+        let err = RpcError::from(Failure::not_sent("t", "unauthorized"));
+        assert_eq!(
+            json!(err),
+            json!({"code":-32000,"message":"message not sent: unauthorized","data":{"task_id":"t","delivery_status":"not_sent"}})
+        );
+        assert_eq!(
+            json!(RpcError::from(String::from("unauthorized"))),
+            json!({"code":-32000,"message":"unauthorized"})
+        );
+    }
 }
