@@ -203,15 +203,15 @@ def model_server(reply):
 
 
 class Pi:
-    def __init__(self, binary, cwd, env, errors, extensions, *, plugin=False):
+    def __init__(self, binary, cwd, env, errors, extensions, *, plugin=False, discover=False):
         self.errors = errors
         self.events, self.stderr = [], []
         self.seq = 0
         self.proc = subprocess.Popen([
-            binary, "--mode", "rpc", "--offline", "--no-extensions", "--no-skills",
+            binary, "--mode", "rpc", "--offline", *([] if discover else ["--no-extensions"]), "--no-skills",
             "--no-context-files", "--no-prompt-templates", "--no-themes", "--no-mcp",
-            "--no-approve", "--model", f"{PROVIDER}/{MODEL}",
-            *(["--tools", "+ls", "--system-prompt", PLUGIN_PROMPT, "--thinking", "high"]
+            "--approve" if discover else "--no-approve", "--model", f"{PROVIDER}/{MODEL}",
+            *(["--tools", "+read,+ls,-bash,-edit,-write" if discover else "+ls", "--system-prompt", PLUGIN_PROMPT, "--thinking", "high"]
               if plugin else ["--no-builtin-tools", "--thinking", "off"]),
             *[arg for ext in extensions for arg in ("-e", ext)],
         ], cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -309,7 +309,7 @@ class Pi:
 
 
 @contextmanager
-def launch(binary, reply, extensions, engine=None, *, plugin=False, bridge=None):
+def launch(binary, reply, extensions, engine=None, *, plugin=False, bridge=None, package=None):
     def checked_reply(request, port):
         pid = model_pid(port)
         if plugin and pid == child.proc.pid:
@@ -317,11 +317,14 @@ def launch(binary, reply, extensions, engine=None, *, plugin=False, bridge=None)
             assert any(m["role"] in ("system", "developer") and PLUGIN_PROMPT in text(m)
                        for m in request["messages"]), request
             actual = {t["function"]["name"] for t in request["tools"]}
-            assert actual == PLUGIN_TOOLS, actual
+            assert actual == ({"read", "ls", "delegate", "cancel", "task_status"} if package else PLUGIN_TOOLS), actual
         elif engine:
             frontend = pid == child.proc.pid
             role = "alfred" if frontend else process_env(pid).get("DOKANA_IDENTITY")
             check_role(request, role, frontend=frontend)
+            if package:
+                prompt = (package / 'prompts' / f'{role}.md').read_text().strip()
+                assert any(prompt in text(m) for m in request['messages'] if m['role'] in ('system', 'developer')), role
         else:
             assert request["model"] == MODEL, request["model"]
         return reply(request, pid)
@@ -353,7 +356,15 @@ def launch(binary, reply, extensions, engine=None, *, plugin=False, bridge=None)
             "models": [{"id": model, "name": model, "reasoning": reasoning, "contextWindow": 64000, "maxTokens": 1024}
                        for model, reasoning in models],
         }}}))
-        child = Pi(binary, root / "cwd", env, errors, extensions, plugin=plugin)
+        if package:
+            assert engine == package / 'bin/dokana-engine'
+            env['DOKANA_WORKER_EXTENSION'] = str(package / 'extensions/worker-bridge.ts')
+            settings = root / 'cwd/.pi/settings.json'
+            subprocess.run([binary, 'install', '-l', '--approve', package], cwd=root/'cwd', env=env, check=True, timeout=20)
+            sources = json.loads(settings.read_text())['packages']
+            assert len(sources) == 1 and (settings.parent / sources[0]).resolve() == package, sources
+            print(f'Installed {package} via {settings}')
+        child = Pi(binary, root / "cwd", env, errors, extensions, plugin=plugin, discover=bool(package and plugin))
         child.cwd, child.env = root / "cwd", env
         try:
             state = child.rpc("get_state")
@@ -997,7 +1008,7 @@ def lost_receipt(binary, engine):
     print('PASS lost frontend receipts are unknown, with one socket write and no replay per tool')
 
 
-def steer_follow_up(binary, engine):
+def steer_follow_up(binary, engine, *, package=None):
     jobs = {"one": "e2e-job-message-one", "two": "e2e-job-message-two"}
     steer = {"one": "e2e-steer: prefer the narrow file", "two": "e2e-steer: keep the second check"}
     follow = {"one": "e2e-follow-up: include the final check", "two": "e2e-follow-up: report both checks"}
@@ -1063,7 +1074,8 @@ def steer_follow_up(binary, engine):
                     return tool(f"message_{key}_follow", "follow_up", task_id=latest.split()[1], message=follow[key])
         return frontend_reply(messages, users, tools)
 
-    with launch(binary, reply, [FRONTEND], engine) as pi:
+    frontend = package / 'extensions/frontend.ts' if package else FRONTEND
+    with launch(binary, reply, [frontend], engine, package=package) as pi:
         def invoke(key, name, task_id, *, error=None):
             start = pi.prompt(f"e2e-message-{key}-{'steer' if name == 'steer' else 'follow'} {task_id}")
             event = pi.wait(name, lambda e: e.get("type") == "tool_execution_end" and e.get("toolName") == name,
@@ -1071,6 +1083,7 @@ def steer_follow_up(binary, engine):
             pi.settled(start)
             if error is not None:
                 assert event["isError"] and error in text(event["result"]), event
+                assert event['result']['details'] == {'delivery_status':'not_sent','task_id':task_id}, event
                 return
             assert not event["isError"], event
             details = event["result"]["details"]

@@ -63,6 +63,7 @@ Expiry fails closed. There is no ordinary model/tool runtime limit. The actor sc
 | `worker_io` | stage prompt/probe, 5 s; input inherits submit deadline | frame fully written or unwritten input withdrawn | partial-frame failure closes transport; never splice/replay |
 | `protocol` | send lifecycle boundary to worker, 10 s | worker ACK/error | hook fails; no successful fence proof |
 | `worker` | startup state handshake / stdin closed on exit, 10 s each | validated state / drained stdout and reaped process | supervisor failure, no fallback success |
+| TS frontend discovery | spawn `serve`, 10 s | discovery line, close or error | terminate discovery child; no user request sent |
 | TS `engineClient` | pending JSON-RPC request, 10 s default | response, abort or connection close | close connection; for live messages classify by possible user write, no replay |
 
 ## M1 protocol

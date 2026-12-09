@@ -326,6 +326,15 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn receiving_snapshot_is_independent_of_remaining_capacity() {
+        let registry = Registry::default();
+        let _inbox = registry.open("t", 1, 1);
+        let tx = registry.0.lock().unwrap()["t"].1.clone();
+        let _held = tx.try_reserve_many(tx.max_capacity()).unwrap();
+        assert_eq!(tx.capacity(), 0);
+        assert!(registry.receiving("t", 1));
+    }
     #[tokio::test]
     async fn stale_or_withdrawn_input_cannot_start_writing() {
         let registry = Registry::default();

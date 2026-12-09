@@ -64,6 +64,10 @@ Pi 的本地包来源是**解包后的目录**，不是 `.tgz`。`-l` 在项目�
 
 `pi list --approve` 只能确认路径已登记；尚未信任的项目直接运行 `pi list` 可能看不到项目包。实际验证时，启动一个**保存历史的新 Pi 会话**（不用 `--no-session`，也不要续接旧会话），请模型用 `delegate` 委派 `explorer` 做一次只读检查，例如列出项目根目录的文件；用 `task_status` 查询，并确认结果回到发起委派的会话分支。包内引擎和 bridge 默认会自动定位；若之前设置了 `DOKANA_ENGINE` 或 `DOKANA_WORKER_EXTENSION`，先确认它们没有把这次检查指回源码或旧包。没有真实模型凭据时，可从仓库根目录完成第 1 步后运行 `tests/e2e/run.py plugin`：它用本地模拟模型验收源码入口及其委派、状态和结果交付，不检查项目安装登记。详见[端到端测试说明](../tests/e2e/README.md)。
 
+### 隔离验收（不挂载到当前项目）
+
+在仓库运行 `python3 tests/e2e/package_smoke.py`。脚本在 `/tmp` 解开 `git archive HEAD`，实际构建 release 包，然后在独立的临时 HOME 和项目中安装、测试两种入口。它不打包未提交的工作树；依赖需已缓存。用 `--keep` 保留并核对打印的归档路径、提交和 SHA-256。详见[测试说明](../tests/e2e/README.md#isolated-release-package)。
+
 ## 4. 更新与卸载
 
 - **源码或临时 `-e` 加载**：退出 Pi，用新的源码或解包路径重新启动即可；不需要执行卸载命令。
