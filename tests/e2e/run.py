@@ -324,7 +324,7 @@ def resolve_pi(executable):
 
 
 @contextmanager
-def launch(binary, reply, extensions, engine=None, *, plugin=False, bridge=None, package=None):
+def launch(binary, reply, extensions, engine=None, *, plugin=False, bridge=None, package=None, role_check=check_role):
     def checked_reply(request, port):
         pid = model_pid(port)
         if plugin and pid == child.proc.pid:
@@ -336,7 +336,7 @@ def launch(binary, reply, extensions, engine=None, *, plugin=False, bridge=None,
         elif engine:
             frontend = pid == child.proc.pid
             role = "alfred" if frontend else process_env(pid).get("DOKANA_IDENTITY")
-            check_role(request, role, frontend=frontend)
+            role_check(request, role, frontend=frontend)
             if package:
                 prompt = (package / 'prompts' / f'{role}.md').read_text().strip()
                 assert any(prompt in text(m) for m in request['messages'] if m['role'] in ('system', 'developer')), role

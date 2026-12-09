@@ -49,6 +49,23 @@ Each integration case writes `[agents.<role>]` model and thinking settings to `$
 
 `cancel`, `recovery`, and `claim_window.py` use Linux pidfds (kernel 5.3+) to observe exact processes.
 
+### M2 acceptance (separate from `run.py all`)
+
+Run from the repo root with the M2 extensions in the working tree, the extensions' dependencies already present, and a matching engine. No install of a Pi package is involved. The driver uses the same isolated environment, loopback provider and real Pi executable as `run.py` and accepts `--pi` and `--engine` overrides.
+
+```sh
+cargo build --offline --locked
+python3 tests/e2e/m2.py direct
+python3 tests/e2e/m2.py sessions
+python3 tests/e2e/m2.py backend
+```
+
+- `direct`: Alfred delegates to Explorer and sends a steer and a follow-up while Explorer's first model response is held. The steer includes the returned task ID; Explorer uses that ID in its own `send`. A second gate prevents completion until an explicit foreground probe sees the attributed progress once. The driver also checks for an unsolicited idle model request across a bounded 1.25 s window. The final foreground probe must contain two separate messages (progress and terminal), and only the terminal payload may appear in the task's durable event row. These checks inspect the provider's actual request bodies, not just Pi's event display.
+- `sessions`: Direct Alfred creates Explorer S1/T1, queries `session_status`, continues via `delegate({session_id,prompt})`, then creates an independent Explorer S2. Checks IDs from model-visible tool replies, status, fresh processes, prior history on T2, and no inherited conversation on S2.
+- `backend`: an authenticated RPC seeds a worker Alfred using `spec.identity`; after that, the real parent and child call `send` with the **child** task ID in both directions. Gates hold the recipient active until its sender has a receipt. The child's report must reach the parent's next request, not be injected into the child. After the parent parks in `wait`, the child's second uplink must be `not_sent`; normal terminal wait/wake must still finish the parent.
+
+These commands are acceptance criteria, not a record of passing M2 integration. A pre-M2 extension fails the provider tool-set check rather than falling back to M1 calls.
+
 ### M1.1 phase 2 receipts
 
 `node --test extensions/tests/live-receipts.test.ts` exercises both registered tools through `engineClient` and a controlled Unix socket (only Pi's host schema constructors are stubbed). It checks `isError` plus `details`, frame counts, rejected hello/no connection, actual reply timeout, lost connection, malformed errors, late and reversed replies, and absence of payload/credential canaries. `live_transport.py` compares the real engine's `error.data` to the actual native IDs on the worker pipe. `lost-receipt` drops the frontend socket after the user frame and checks real Pi retains `details: {delivery_status:"unknown",task_id}` without inventing an ID. `steer-follow-up` still asserts the exact three-field success receipts; `branch` checks `not_sent`, and `plugin` checks ordinary Pi's unchanged tool selection.
