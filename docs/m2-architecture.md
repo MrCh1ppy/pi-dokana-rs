@@ -156,7 +156,7 @@ List result:
 send({ task_id, message, mode: "steer" | "follow_up" })
 ```
 
-The legacy model-facing names `steer` and `follow_up` may remain as wrappers; they must use the same engine semantics and the same receipt vocabulary. There is no separate delivery path for wrappers.
+Expose `send` as the model tool for live messages. The old private wire methods `steer` and `follow_up` remain a downlink-only compatibility exception for old clients; their M1 authorization does not require the exact creating foreground connection or a current sender activation. Do not expose them as duplicate model tools or fall back to them from `send`. See the [Rust live wire contract](m1-architecture.md#m2-live-wire-integration-rust) for the exact distinction.
 
 ### 4.1 Authorization along one direct edge
 
@@ -180,7 +180,7 @@ The sender is authenticated by its connection. A `task_id` or message content ca
 **Design (normative).**
 
 - A downlink is delivered to the exact target task's live input window and generation.
-- An uplink is delivered to the original creating parent **task's** live window: the exact task that created the child, not a later turn in the parent session.
+- An uplink is delivered to the exact original creating parent **task** and the activation open when its route is resolved. Reauthorization and the first write check that activation and the delivery deadline; an unwritten item must not move to a later activation or a later turn in the parent session.
 - If the creating owner is a frontend/root rather than a worker task, the route is the current authenticated frontend branch that created the root, not an arbitrary branch or session.
 - The route is selected from the authenticated ownership relation. It is not a fallback chain: no “try parent, then session, then newest task” behavior.
 - A send to a waiting or exited parent/child is not an auto-wake. It fails admission rather than starting a worker, issuing a wait/resume prompt, synthesizing a turn, or creating a task event.
@@ -230,7 +230,7 @@ Engine acceptance is distinct from Pi acceptance. Passing authorization and admi
 - Existing read-only status/result delivery remains separate from the new session and live-message surfaces.
 - Old tasks with no usable session mapping are not silently migrated or made resumable.
 - Pi session IDs/paths, worker IDs, and generations remain internal evidence; they are never the public continuation key.
-- Legacy tool names may be retained as wrappers, but they must not create alternate authorization or delivery behavior.
+- The old `steer`/`follow_up` wire methods are for compatibility with old clients only, not duplicate model tools or fallback paths.
 
 **Unverified.** TS field exposure and the legacy-to-session normalization step remain integration details. The Rust delegate success and selector rules above are the Session baseline.
 

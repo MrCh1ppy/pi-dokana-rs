@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 mod frontend;
 #[cfg(test)]
 mod tests;
-use frontend::Frontends;
+use frontend::{Address, Frontends};
 pub(crate) use frontend::{FrontendAck, FrontendPoll};
 use std::{
     collections::HashMap,
@@ -164,10 +164,14 @@ impl Progress {
         Failure::new(status, task, self.rpc_id.clone(), reason.into())
     }
 }
+enum Source {
+    Worker(Permit),
+    Foreground(Address),
+}
 pub(crate) struct Delivery {
     call: Value,
     task: String,
-    source: Option<Box<Permit>>,
+    source: Option<Box<Source>>,
     pub kind: MessageKind,
     pub message: String,
     permit: Permit,
@@ -193,22 +197,32 @@ impl Delivery {
     ) -> std::io::Result<usize> {
         use std::{future::poll_fn, pin::Pin, task::Poll};
         poll_fn(|cx| {
-            // Hold no lock across Pending. Revocation and first positive write are totally ordered.
-            let map = self.permit.registry.0.lock().unwrap();
-            let mut p = self.progress.lock().unwrap();
-            if p.phase == Phase::Withdrawn
-                || Instant::now() >= self.expires
-                || (p.phase == Phase::Unsent
-                    && (!self.permit.current(&map)
-                        || self.source.as_ref().is_some_and(|s| !s.current(&map))))
-            {
-                return Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
+            // Lock order: worker registry -> foreground state -> write progress.
+            // Hold no lock across Pending. Revocation and the first positive
+            // write are ordered; revocation does not truncate an in-flight frame.
+            let registry = &self.permit.registry;
+            let map = registry.0.lock().unwrap();
+            let mut write = |source_current| {
+                let mut p = self.progress.lock().unwrap();
+                if p.phase == Phase::Withdrawn
+                    || Instant::now() >= self.expires
+                    || (p.phase == Phase::Unsent && !(source_current && self.permit.current(&map)))
+                {
+                    return Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
+                }
+                let written = Pin::new(&mut *input).poll_write(cx, bytes);
+                if matches!(written, Poll::Ready(Ok(n)) if n > 0) {
+                    p.phase = Phase::Written;
+                }
+                written
+            };
+            match self.source.as_deref() {
+                Some(Source::Foreground(address)) => {
+                    registry.1.with_current(&self.task, address, write)
+                }
+                Some(Source::Worker(source)) => write(source.current(&map)),
+                None => write(true),
             }
-            let written = Pin::new(&mut *input).poll_write(cx, bytes);
-            if matches!(written,Poll::Ready(Ok(n)) if n>0) {
-                p.phase = Phase::Written;
-            }
-            written
         })
         .await
     }
@@ -226,6 +240,17 @@ impl Delivery {
                         .as_u64()
                         .is_none_or(|a| a == self.permit.epoch.activation) =>
             {
+                if let Some(Source::Foreground(address)) = self.source.as_deref() {
+                    if !self
+                        .permit
+                        .registry
+                        .1
+                        .with_current(&self.task, address, |current| current)
+                    {
+                        self.not_sent("owning foreground connection or branch changed");
+                        return None;
+                    }
+                }
                 Some(self)
             }
             Ok(_) => {
@@ -359,14 +384,21 @@ impl Registry {
             (map.get(id).cloned(), source)
         };
         let uplink = send && call["worker_id"] == id;
-        let foreground = if uplink { self.1.address(id) } else { None };
+        let foreground_source = if send && call["kind"] == "frontend" {
+            Some(
+                self.1
+                    .address(id)
+                    .filter(|a| a.connection == connection)
+                    .ok_or_else(|| not_sent("task belongs to another foreground connection"))?,
+            )
+        } else {
+            None
+        };
+        let foreground_target = if uplink { self.1.address(id) } else { None };
         let route = timeout_at(expires, db.call("authorized_call", call.clone()))
             .await
             .map_err(|_| not_sent("authorization timed out"))?
             .map_err(|e| not_sent(&e.to_string()))?;
-        if send && call["kind"] == "frontend" && !self.1.owns(connection, id) {
-            return Err(not_sent("task belongs to another foreground connection"));
-        }
         let message = if uplink {
             // JSON-quote the body so it cannot forge the engine's attribution or boundary.
             let mode = match kind {
@@ -385,7 +417,7 @@ impl Registry {
             if !source.current(&map) {
                 return Err(not_sent("caller activation is no longer active"));
             }
-            let address = foreground
+            let address = foreground_target
                 .ok_or_else(|| not_sent("owning foreground branch is not receiving messages"))?;
             return self
                 .1
@@ -417,7 +449,10 @@ impl Registry {
             },
             call,
             task: task.clone(),
-            source: source.map(Box::new),
+            source: source
+                .map(Source::Worker)
+                .or_else(|| foreground_source.map(Source::Foreground))
+                .map(Box::new),
             kind,
             message,
             progress: progress.clone(),

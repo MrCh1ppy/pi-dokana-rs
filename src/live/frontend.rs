@@ -61,11 +61,23 @@ struct Offer {
     reply: oneshot::Sender<DeliveryResult>,
 }
 pub(super) struct Address {
-    connection: u64,
-    epoch: Lease,
+    pub(super) connection: u64,
+    revision: Option<Arc<()>>,
+}
+impl Address {
+    fn matches_window(&self, window: Option<&Window>) -> bool {
+        match (&self.revision, window) {
+            (Some(revision), Some(window)) => Arc::ptr_eq(revision, &window.revision),
+            (None, None) => true,
+            _ => false,
+        }
+    }
 }
 struct Window {
     epoch: Lease,
+    // A distinct identity on every observed epoch transition, even if a client
+    // accidentally cycles back to an earlier identifier.
+    revision: Arc<()>,
     anchors: HashSet<String>,
     offers: VecDeque<Offer>,
 }
@@ -85,8 +97,18 @@ impl Frontends {
             .owners
             .insert(task.into(), connection);
     }
-    pub(super) fn owns(&self, connection: u64, task: &str) -> bool {
-        self.0.lock().unwrap().owners.get(task) == Some(&connection)
+    // The callback runs under the same lock that revokes the address on a
+    // disconnect or epoch transition. Never retain this lock across Pending.
+    pub(super) fn with_current<T>(
+        &self,
+        task: &str,
+        address: &Address,
+        f: impl FnOnce(bool) -> T,
+    ) -> T {
+        let state = self.0.lock().unwrap();
+        let current = state.owners.get(task) == Some(&address.connection)
+            && address.matches_window(state.windows.get(&address.connection));
+        f(current)
     }
     pub(super) fn release(&self, task: &str) {
         // Outstanding offered items may still be ACKed truthfully after the
@@ -101,8 +123,14 @@ impl Frontends {
     pub(super) fn address(&self, task: &str) -> Option<Address> {
         let state = self.0.lock().unwrap();
         let connection = *state.owners.get(task)?;
-        let epoch = state.windows.get(&connection)?.epoch.clone();
-        Some(Address { connection, epoch })
+        let revision = state
+            .windows
+            .get(&connection)
+            .map(|window| window.revision.clone());
+        Some(Address {
+            connection,
+            revision,
+        })
     }
     pub(super) fn submit(
         &self,
@@ -122,7 +150,7 @@ impl Frontends {
         let window = state
             .windows
             .get_mut(&address.connection)
-            .filter(|w| w.epoch == address.epoch && w.anchors.contains(anchor))
+            .filter(|w| address.matches_window(Some(w)) && w.anchors.contains(anchor))
             .ok_or_else(|| fail("owning foreground branch is not receiving messages"))?;
         let now = Instant::now();
         if now >= expires {
@@ -171,11 +199,13 @@ impl Frontends {
         let mut state = self.0.lock().unwrap();
         let window = state.windows.entry(connection).or_insert_with(|| Window {
             epoch: params.epoch.clone(),
+            revision: Arc::new(()),
             anchors: HashSet::new(),
             offers: VecDeque::new(),
         });
         if window.epoch != params.epoch {
             window.epoch = params.epoch;
+            window.revision = Arc::new(());
             window.offers.clear();
         }
         window.anchors = params.anchors;

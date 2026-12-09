@@ -126,8 +126,26 @@ async fn native_uplink_and_downlink_preserve_pi_receipts_for_the_child_task() {
     );
     let receipt = run.send(&child, 11, &child).await.unwrap();
     let delivery = parent_io.rx.try_recv().unwrap();
-    let _next_parent_io = run.open(&parent, 2, 10);
+    let mut next_parent_io = run.open(&parent, 2, 10);
     assert!(delivery.authorized(run.db.clone(), 1).await.is_none());
+    assert_eq!(
+        json!(receipt.wait().await.unwrap_err())["delivery_status"],
+        "not_sent"
+    );
+    let receipt = run.send(&child, 11, &child).await.unwrap();
+    let mut delivery = next_parent_io
+        .rx
+        .try_recv()
+        .unwrap()
+        .authorized(run.db.clone(), 1)
+        .await
+        .unwrap();
+    delivery.expires = Instant::now();
+    assert!(delivery
+        .write_chunk(&mut tokio::io::sink(), b"test")
+        .await
+        .is_err());
+    drop(delivery);
     assert_eq!(
         json!(receipt.wait().await.unwrap_err())["delivery_status"],
         "not_sent"
@@ -145,6 +163,115 @@ async fn native_uplink_and_downlink_preserve_pi_receipts_for_the_child_task() {
         .await
         .unwrap();
     assert!(run.send(&child, 11, &child).await.is_err());
+}
+
+async fn foreground_downlink(run: &Running, task: &str) -> Receipt {
+    run.db
+        .live
+        .submit(
+            &run.db,
+            json!({"kind":"frontend","method":"send","params":{
+        "task_id":task,"mode":"steer","message":"downlink","anchors":["A"]}}),
+            10,
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn foreground_revocation_while_first_write_is_held_sends_zero_bytes() {
+    use std::{
+        future::Future,
+        task::{Context, Waker},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let run = Running::new().await;
+    let live = &run.db.live;
+    for action in ["disconnect", "rotate", "register"] {
+        let task = run.task(action, None).await;
+        let mut worker = run.open(&task, 1, 11);
+        live.bind_frontend_task(&task, 10);
+        if action == "rotate" {
+            poll(live, 10, 1, &["A"]);
+        }
+        let receipt = foreground_downlink(&run, &task).await;
+        let delivery = worker
+            .rx
+            .try_recv()
+            .unwrap()
+            .authorized(run.db.clone(), 1)
+            .await
+            .unwrap();
+        let mut requests = crate::worker_io::Requests::default();
+        requests.input(delivery).unwrap();
+        let (mut w, mut r) = tokio::io::duplex(1);
+        w.write_all(b"X").await.unwrap(); // saturate the native pipe before any command bytes
+        {
+            let write = requests.write_chunk(&mut w);
+            tokio::pin!(write);
+            assert!(write
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending());
+            match action {
+                "disconnect" => {
+                    live.frontend_disconnect(10);
+                    poll(live, 12, 1, &["A"]); // a replacement socket cannot acquire the permit
+                }
+                "rotate" => {
+                    poll(live, 10, 2, &["A"]);
+                    poll(live, 10, 1, &["A"]); // even an identifier cycle must not revive an attempt
+                }
+                "register" => {
+                    poll(live, 10, 1, &["A"]);
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(r.read_u8().await.unwrap(), b'X');
+            write.await.unwrap(); // the worker discards this unwritten frame, without failing transport
+        }
+        assert!(!requests.writing());
+        drop(w);
+        let mut unexpected = Vec::new();
+        r.read_to_end(&mut unexpected).await.unwrap();
+        assert!(unexpected.is_empty(), "{action} wrote {unexpected:?}");
+        let failure = json!(receipt.wait().await.unwrap_err());
+        assert_eq!(failure["delivery_status"], "not_sent", "{action}");
+        assert!(failure["rpc_id"].is_string()); // allocated at stage, but no bytes written
+        live.frontend_disconnect(10);
+    }
+}
+
+#[tokio::test]
+async fn disconnect_after_partial_native_write_keeps_uncertain_receipt() {
+    use tokio::io::AsyncReadExt;
+    let run = Running::new().await;
+    let live = &run.db.live;
+    let task = run.task("partial", None).await;
+    let mut worker = run.open(&task, 1, 11);
+    live.bind_frontend_task(&task, 10);
+    let receipt = foreground_downlink(&run, &task).await;
+    let delivery = worker
+        .rx
+        .try_recv()
+        .unwrap()
+        .authorized(run.db.clone(), 1)
+        .await
+        .unwrap();
+    let mut requests = crate::worker_io::Requests::default();
+    requests.input(delivery).unwrap();
+    let (mut w, mut r) = tokio::io::duplex(1);
+    requests.write_chunk(&mut w).await.unwrap();
+    assert!(requests.writing());
+    live.frontend_disconnect(10);
+    assert_eq!(r.read_u8().await.unwrap(), b'{');
+    requests.write_chunk(&mut w).await.unwrap(); // permit revocation must not truncate a partial frame
+    assert_eq!(r.read_u8().await.unwrap(), b'"');
+    drop(requests); // no correlated Pi reply
+    let failure = json!(receipt.wait().await.unwrap_err());
+    assert_eq!(failure["delivery_status"], "unknown");
+    assert!(failure["rpc_id"].is_string());
 }
 
 fn poll(registry: &Registry, conn: u64, epoch: u64, anchors: &[&str]) -> Value {
