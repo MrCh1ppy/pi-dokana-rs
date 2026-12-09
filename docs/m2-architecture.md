@@ -1,20 +1,19 @@
 # M2.0: stable sessions, delegation, and live model messages
 
-**Reading this snapshot:** the status labels below describe the Rust baseline before the Pi integration landed. For current extension behavior and real Pi 1.8.0 loopback observations, see the [extensions guide](../extensions/README.md) and [M2 acceptance results](../tests/e2e/README.md#m2-acceptance-separate-from-runpy-all).
-
-**Status at the baseline:** M2.0 architecture alignment draft. The Rust session and live-wire paths described below are implemented through the cited engine baseline; the TypeScript frontend/worker integration is still being completed and is not verified here. This is not an implementation report and not a test report.
+**Status:** M2.0 is implemented in Rust through commit 9d02817 and in the TypeScript extension through the same commit. The five M2 acceptance cases (`direct`, `sessions`, `backend`, `abort-steer`, `abort-follow-up`) passed with real Pi 1.8.0 and a local loopback provider. See the [extensions guide](../extensions/README.md), [M2 acceptance results](../tests/e2e/README.md#m2-acceptance-separate-from-runpy-all), and [verification boundaries](m2-verification.md). The statements below are the intended contract; the verification note records exactly which boundaries were exercised. Behavior is verified against Pi 1.8.0 only, not other Pi versions.
 
 **Relationship to M1:** [M1](m1-architecture.md) remains authoritative for delivery fencing, task generations, completion proof, recovery, and task events. M2.0 adds a stable session identity around that machinery and a bidirectional model-message path. Where this document is silent, M1 behavior is unchanged.
 
-**Relationship to baseline testing:** baseline testing is a separate deliverable. This document does not define test cases, environments, pass/fail criteria, or expected results, and it asserts no test outcome. If baseline testing exposes a conflict, the safety invariants below take precedence and the exact M2.0 surface should be refined during integration.
+**Relationship to baseline testing:** this document is not the test plan; cases, environments, and pass/fail criteria live in `tests/e2e/`. It cites acceptance results only to identify which behavior was exercised. If testing exposes a conflict, the safety invariants below take precedence and the M2.0 surface should be refined.
 
 ## Status labels
 
 - **Design (normative):** intended M2.0 contract. “Must” and “must not” are design requirements.
-- **Unverified:** behavior that is not established by this document. It may be plausible or partially present, but it is not a promise and must be confirmed during integration.
+- **Implemented:** present in the Rust engine and/or TypeScript extension through the cited commit.
+- **Verified (Pi 1.8.0):** exercised by the cited acceptance cases with real Pi 1.8.0 and a local loopback provider. Other Pi versions are not implied.
 - **Limitation:** an accepted boundary of the design, not a temporary bug claim.
 
-The current tree contains related internals such as `session_key`, owner and branch checks, and task-scoped delivery. Their presence is not evidence that every M2.0 rule below is already implemented or tested.
+The current tree contains related internals such as `session_key`, owner and branch checks, and task-scoped delivery. Their presence alone is not evidence; the status and verification note record what the acceptance cases actually exercised.
 
 ## Implementation status
 
@@ -22,8 +21,8 @@ The current tree contains related internals such as `session_key`, owner and bra
 | --- | --- |
 | Session Rust: stable `session_id`, delegate continuation/replay, `session_status`, hidden-head `can_resume`, completion fingerprint/migration | **Rust session baseline through commit 3418aae.** The shapes, ownership rules, and completion-history checks in §§1–3 are the implemented contract. This is not a test report. |
 | Rust live wire: `send` authorization/routing, exact parent activation, downlink and foreground receipt shapes, `frontend_live_poll`/`frontend_live_ack` | **Rust live-wire baseline through commit dd87c7a.** §4 routing and §5 receipt shapes are implemented in the engine; this is not a test report. |
-| TS tool names, schemas, frontend injection, and display wiring | **Work in progress.** The TypeScript integration is still being completed; exact Pi custom-message injection, idle/busy behavior, epoch fencing, and display remain unverified here. |
-| M1 delivery receipts | **Existing M1 behavior.** Reused vocabulary; TS delivery/ack wiring remains work in progress. |
+| TS tool names, schemas, frontend injection, and display wiring | **Implemented through 9d02817 and verified with Pi 1.8.0 loopback.** Custom-message injection, idle/busy handling, epoch fencing, and display are exercised by the M2 acceptance cases; exact rendering is verified against Pi 1.8.0 only. |
+| M1 delivery receipts | **Existing M1 behavior, extended in M2.** Reused vocabulary; TS delivery/ack wiring is implemented through 9d02817. |
 
 ## 1. Scheme B: stable session identity
 
@@ -109,7 +108,7 @@ The new turn gets a new `task_id`, a new request ID, and a new worker process. T
 - The “newest completed and history valid” check, the insert of the next turn, and the active-exclusivity decision are serialized in the engine's database actor/transaction. Concurrent continuations cannot create two active turns for one session.
 - Active exclusivity is per session within one daemon scope. It does not coordinate separate scopes or independent daemons.
 
-**Unverified.** Exact response field order, the deprecation window for the legacy selector, and the point at which TS normalizes `task_id` to `session_id` remain integration details.
+**Not normative.** Exact response field order and the deprecation window for the legacy selector are not part of the contract. The TypeScript frontend maps a legacy `task_id` selector to a session continuation; callers must not depend on that internal mapping point.
 
 ## 3. `session_status`
 
@@ -150,11 +149,11 @@ List result:
 
 **Limitation.** `can_resume` is advisory. The state may change before a later `delegate`, so `delegate` repeats all checks. A true value is not a reservation. The exact creating parent **task** remains the owner of delegate receipt replay and the original live input window even when a later turn in the same parent session can see the child session.
 
-**Unverified.** TS exposure, display naming, and frontend list rendering are work in progress. The Rust single/list shapes above are the Session baseline; callers must not rely on an additional hidden listing mode.
+**Implemented.** The TypeScript frontend exposes the single/list shapes and lists visible sessions; display naming and rendering are extension details, not engine contract. Callers must not rely on an additional hidden listing mode.
 
 ## 4. Model sending: `send` with `steer` and `follow_up` modes
 
-**Status: Rust engine wire implemented; TypeScript integration in progress.** The engine-side `send` authorization, exact-task/exact-activation routing, downlink receipts, and foreground poll/ack are implemented in Rust (through commit dd87c7a). The model-facing TypeScript tool wiring and the Pi custom-message injection/rendering are still being completed and are not verified here. M2.0 model messaging carries an explicit task, message, and mode:
+**Status: implemented in the Rust engine and the TypeScript extension through commit 9d02817, verified with real Pi 1.8.0 loopback.** The engine-side `send` authorization, exact-task/exact-activation routing, downlink receipts, and foreground poll/ack are implemented in Rust; the model-facing TypeScript tool wiring and Pi custom-message injection/rendering are implemented in the extension. M2.0 model messaging carries an explicit task, message, and mode:
 
 ```text
 send({ task_id, message, mode: "steer" | "follow_up" })
@@ -203,11 +202,11 @@ The sender is authenticated by its connection. A `task_id` or message content ca
 - On an idle target, a message must not start a model turn. A foreground custom message may be appended as context with no turn trigger; a worker input that would require starting a turn or a synthetic prompt is not admitted or is left undelivered according to the native queue contract. The engine must not wake the worker.
 - The custom message must not be counted as a terminal assistant answer, copied into a terminal result, or acknowledged as one.
 
-**Unverified.** The Rust engine already emits the attributed uplink envelope and foreground offer shape. The TypeScript custom-message injection/rendering is still being completed: the exact Pi custom-message type/persistence behavior, whether and how an idle target queues without a turn, the precise busy-window boundary across compaction and extension hooks, and the final attributed-message rendering are integration details. They must be verified against the Pi version in use before M2.0 claims them as behavior.
+**Verified on Pi 1.8.0.** With real Pi 1.8.0 and local loopback, an idle target appended context with `triggerTurn:false` without starting a model turn; a busy target queued the message and consumed it after the current work; the attributed progress appeared exactly once before a separate terminal result. Busy-window boundaries across compaction and extension hooks are covered by Node tests with a controlled/held socket, not by the real-Pi loopback cases. The custom-message type, persistence, and rendering are verified against Pi 1.8.0; other Pi versions are not established.
 
 ## 5. Delivery receipts
 
-**Status: M1 receipt behavior preserved; Rust engine live routing implemented through commit dd87c7a; TypeScript delivery/ack wiring in progress.** The receipt vocabulary is:
+**Status: implemented and verified; M1 receipt behavior preserved.** Rust live routing and TypeScript delivery/ack wiring are implemented through commit 9d02817. The receipt vocabulary is:
 
 | Receipt | Meaning | Retry policy |
 | --- | --- | --- |
@@ -238,24 +237,26 @@ Receipt IDs differ by path. Native downlink success is `{task_id,rpc_id,disposit
 - Pi session IDs/paths, worker IDs, and generations remain internal evidence; they are never the public continuation key.
 - The old `steer`/`follow_up` wire methods are for compatibility with old clients only, not duplicate model tools or fallback paths.
 
-**Unverified.** TS field exposure and the legacy-to-session normalization step remain integration details. The Rust delegate success and selector rules above are the session baseline; the public success payload excludes the internal `created` flag.
+**Implemented.** The TypeScript frontend exposes the fields above and maps the legacy selector to a session continuation. The Rust delegate success and selector rules above are the session baseline; the public success payload excludes the internal `created` flag.
 
-## 7. Remaining limitations and work in progress
+## 7. Limitations and verification boundaries
 
-Session Rust items are implemented through commit 3418aae, and the Rust live-wire items through commit dd87c7a; they are not claimed here as test results. TypeScript integration items remain in progress and are not verified here.
+M2.0 is implemented in Rust through commit 3418aae/9d02817 and in the TypeScript extension through 9d02817. The M2 acceptance cases passed with real Pi 1.8.0 loopback; deeper unit and migration evidence is listed below. These are not full-Pi results for every boundary.
 
 | Area | Status / boundary |
 | --- | --- |
-| Identity | Session Rust uses stable `session_id`; TS naming and any compatibility alias remain work in progress. |
+| Identity | Session Rust uses stable `session_id`; the TypeScript frontend uses the same ID and adds no separate public alias. Internal naming remains an extension detail. |
 | Continuation | Rust enforces newest-record visibility and history validation. A completed turn pins the validated managed-history SHA-256 only when the header matches the verified native session; continuation must match that fingerprint and rechecks it before launch. |
-| Completion fingerprint/migration | Upgrading adds `completion_sha256`; only rows already `completed` at migration become `legacy`, which bypasses digest comparison but not file validation. New completions with no witness are not resumable. |
-| Idempotency | Session Rust binds post-M2 selector mode and prompt and preserves prompt-insensitive replay for pre-M2 receipts. TS normalization remains work in progress. |
+| Completion fingerprint/migration | Upgrading adds `completion_sha256`; only rows already `completed` at migration become `legacy`, which bypasses digest comparison but not file validation. New completions with no witness are not resumable. The migration itself is covered by Rust tests, not by a real Pi upgrade. |
+| Idempotency | Session Rust binds post-M2 selector mode and prompt and preserves prompt-insensitive replay for pre-M2 receipts. The legacy-to-session normalization is implemented in the frontend. |
 | Concurrency | Active exclusivity is enforced in one serialized engine scope. It provides no global ordering across independent daemons, and it does not serialize individual messages within an already active turn. |
-| `session_status` | Rust single/list shapes, newest-visible snapshot selection, and hidden-head `can_resume:false` are the session baseline. TS exposure and display remain work in progress. |
-| Authorization | Session continuation/status scope is the current parent session; exact creating parent task owns delegate replay/live window. The Rust live wire enforces the exact authenticated connection/activation and direct child-parent task edge; TS exposure remains in progress. |
-| Routing | Uplink to the exact creating parent task's currently open activation or to the creating frontend branch is implemented in Rust, with no cross-session lookup or fallback chain. Waiting/exited auto-wake is explicitly excluded. TS wiring remains in progress. |
-| Pi injection | Custom-message type, persistence, idle behavior, compaction interaction, and the precise busy/idle boundary are Pi-version-dependent and not established here. |
-| Receipts | Native downlink uses `rpc_id`; foreground uplink uses `delivery_id`. `queued`/`handled` remain native-handling acknowledgements only, not model consumption. `unknown` remains non-retryable. The Rust engine routing is implemented; TS delivery/ack wiring remains in progress. |
+| `session_status` | Rust single/list shapes, newest-visible snapshot selection, and hidden-head `can_resume:false` are the session baseline. TypeScript frontend exposure and list rendering are implemented through 9d02817. |
+| Authorization | Session continuation/status scope is the current parent session; exact creating parent task owns delegate replay/live window. The live wire enforces the exact authenticated connection/activation and direct child-parent task edge; TypeScript exposure is implemented through 9d02817. |
+| Routing | Uplink to the exact creating parent task's currently open activation or to the creating frontend branch is implemented, with no cross-session lookup or fallback chain. Waiting/exited auto-wake is explicitly excluded. TypeScript wiring is implemented through 9d02817. |
+| Pi injection | Custom-message type, persistence, and idle/busy behavior were verified with Pi 1.8.0. Compaction and held-socket boundaries are covered by Node tests, not by real-Pi loopback. Other Pi versions are not established. |
+| Receipts | Native downlink uses `rpc_id`; foreground uplink uses `delivery_id`. `queued`/`handled` remain native-handling acknowledgements only, not model consumption. `unknown` remains non-retryable. Rust routing and TypeScript delivery/ack wiring are implemented through 9d02817. |
+| Legacy selector | The legacy `task_id` continuation path uses the same safety checks. It was exercised by the M1 `branch`/`history` scenarios, not by the five M2 cases. |
+| Packaging | The isolated release-package smoke covers the ordinary package path and `steer-follow-up`; it does not run the five M2 cases. |
 | Security | Messages are untrusted model-context data. The feature is not a sandbox, does not expand user authorization, and does not make task IDs or session IDs credentials. |
 | Compatibility | Legacy `task_id` continuation uses the same safety checks; old unmapped records are not promised to be resumable. |
 
@@ -265,5 +266,5 @@ Session Rust items are implemented through commit 3418aae, and the Rust live-wir
 - No hidden fallback history, cross-branch history reuse, or silent new-session substitution.
 - No administrator or global cross-session privilege.
 - No exactly-once execution or exactly-once tool-side-effect guarantee.
-- No promise that the current implementation already satisfies every design statement in this document.
-- No test conclusions. Baseline testing remains a separate task.
+- No claim that every design statement is proven in every environment; verification covers the cited cases and Pi 1.8.0.
+- No test conclusions beyond the cited acceptance cases; deeper boundaries remain in `tests/e2e/` and [the verification note](m2-verification.md).
