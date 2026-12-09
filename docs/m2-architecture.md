@@ -1,6 +1,6 @@
 # M2.0: stable sessions, delegation, and live model messages
 
-**Status:** design draft for M2.0 integration. This document describes intended semantics and accepted limitations; it is not an implementation report and not a test report.
+**Status:** M2.0 architecture alignment draft. The Rust session and live-wire paths described below are implemented through the cited engine baseline; the TypeScript frontend/worker integration is still being completed and is not verified here. This is not an implementation report and not a test report.
 
 **Relationship to M1:** [M1](m1-architecture.md) remains authoritative for delivery fencing, task generations, completion proof, recovery, and task events. M2.0 adds a stable session identity around that machinery and a bidirectional model-message path. Where this document is silent, M1 behavior is unchanged.
 
@@ -18,10 +18,10 @@ The current tree contains related internals such as `session_key`, owner and bra
 
 | Surface | Status in this document |
 | --- | --- |
-| Session Rust: stable `session_id`, delegate continuation/replay, `session_status`, hidden-head `can_resume` | **Session Rust baseline (commit 40214d0).** The shapes and ownership rules in §§1–3 are the implemented contract. This is not a test report. |
-| Live model send/uplink, receipt routing, Pi custom-message injection | **Work in progress.** §4 describes intended semantics; exact live/TS behavior is not verified here. |
-| TS tool names, schemas, and frontend display wiring | **Work in progress.** The engine shapes in this document take precedence over current UI wrappers. |
-| M1 delivery receipts | **Existing M1 behavior.** Reused vocabulary; routing it through M2 live/TS remains work in progress. |
+| Session Rust: stable `session_id`, delegate continuation/replay, `session_status`, hidden-head `can_resume`, completion fingerprint/migration | **Rust session baseline through commit 3418aae.** The shapes, ownership rules, and completion-history checks in §§1–3 are the implemented contract. This is not a test report. |
+| Rust live wire: `send` authorization/routing, exact parent activation, downlink and foreground receipt shapes, `frontend_live_poll`/`frontend_live_ack` | **Rust live-wire baseline through commit dd87c7a.** §4 routing and §5 receipt shapes are implemented in the engine; this is not a test report. |
+| TS tool names, schemas, frontend injection, and display wiring | **Work in progress.** The TypeScript integration is still being completed; exact Pi custom-message injection, idle/busy behavior, epoch fencing, and display remain unverified here. |
+| M1 delivery receipts | **Existing M1 behavior.** Reused vocabulary; TS delivery/ack wiring remains work in progress. |
 
 ## 1. Scheme B: stable session identity
 
@@ -39,7 +39,7 @@ The current tree contains related internals such as `session_key`, owner and bra
 
 ## 2. Delegation and continuation
 
-**Session Rust baseline (commit 40214d0).** The model-facing operation is a delegation with an explicit role. The first call without a session creates a session; a later call with the same `session_id` may append one new turn.
+**Rust session baseline through commit 3418aae.** The model-facing operation is a delegation: a new session carries an explicit role, while a `session_id` continuation recovers the recorded role. The first call without a session creates a session; a later call with the same `session_id` may append one new turn.
 
 Request shape (Rust Session baseline):
 
@@ -52,11 +52,12 @@ delegate({ role, prompt, session_id? | task_id? })
 ### 2.1 First delegation
 
 - Without `session_id` and without the legacy `task_id`, the engine creates a new session, its first task, and its managed history mapping.
-- The delegate success payload carries `session_id`, `task_id`, and `request_id`; the existing `created` boolean remains part of the response.
+- The public delegate success payload carries `session_id`, `task_id`, and `request_id` only.
 
   ```json
-  { "session_id": "…", "task_id": "…", "request_id": "…", "created": true }
+  { "session_id": "…", "task_id": "…", "request_id": "…" }
   ```
+- The internal `created` flag is consumed by the daemon to bind or spawn the new task and is removed before the reply. It is not part of the public success shape.
 - A new session must not inherit a worker, a Pi process, a Pi path, or an ambient history.
 - The selected role must be one of the roles allowed by the calling model. Role validation remains a frontend/extension policy; the engine continues to treat `spec.identity` as opaque.
 
@@ -67,7 +68,8 @@ A request with an existing `session_id` creates a new turn only if all of the fo
 1. The caller is authenticated and owns the session under the branch/session scope rules in §2.4.
 2. The requested role matches the session's recorded role.
 3. The newest turn in the session is `completed`.
-4. The managed history is valid for continuation: the engine has the expected mapping and can establish that the prior turn exited successfully with a usable history. The exact validation boundary is an integration detail; an absent, unreadable, ambiguous, or unverified history is not valid.
+4. The managed history is valid for continuation: the engine has the expected mapping, the prior turn exited successfully, and the current managed-history file passes validation. For a `completed` turn, the engine records the SHA-256 digest of that validated file only when the file header matches the worker's verified native session ID; continuation requires the stored digest to equal the current file's digest, and the launch path rechecks it immediately before starting Pi. A missing or mismatched witness blocks continuation.
+   - Upgrading an older database adds the `completion_sha256` column and marks tasks already `completed` at migration time as `legacy`. `legacy` bypasses only the digest comparison; the history file must still validate. A task completed after migration with no valid witness, or a task that was not `completed` at migration time, has no compatibility bypass. An absent, unreadable, ambiguous, or unverified history is not valid.
 5. No other turn is active or pending in that session.
 
 The new turn gets a new `task_id`, a new request ID, and a new worker process. The `session_id` stays unchanged. The previous turn record remains unchanged.
@@ -83,7 +85,7 @@ The new turn gets a new `task_id`, a new request ID, and a new worker process. T
 
 ### 2.4 Ownership and compatibility
 
-**Session Rust baseline (commit 40214d0).**
+**Rust session baseline through commit 3418aae.**
 
 - A frontend caller may continue a session only when the session is visible on the caller's current Pi branch.
 - Worker continuation and `session_status` scope is the authenticated **current parent session**: the target session's `owner_session_key` must match the calling worker's current `session_key`. A grandchild, sibling, or another branch remains outside that scope.
@@ -94,7 +96,7 @@ The new turn gets a new `task_id`, a new request ID, and a new worker process. T
 
 ### 2.5 Idempotency and active exclusivity
 
-**Session Rust baseline (commit 40214d0).**
+**Rust session baseline through commit 3418aae.**
 
 - A delegation is idempotent for the same authenticated request: the same connection identity and request ID return the already allocated result **before** new role, head, completion, history, or exclusivity checks are run.
 - Replay must not create a second task and must not fail merely because the session head moved after the original allocation. For example, if the original request created turn N and later turn N+1 was created by another request, replaying the original request still returns turn N.
@@ -109,7 +111,7 @@ The new turn gets a new `task_id`, a new request ID, and a new worker process. T
 
 ## 3. `session_status`
 
-**Session Rust baseline (commit 40214d0).** `session_status` takes `session_id`, not `task_id`, and is read-only: it does not reserve a turn, wake a worker, or reserve delivery capacity. Omitting `session_id` lists visible sessions; supplying it returns one session or fails with "session not visible".
+**Rust session baseline through commit 3418aae.** `session_status` takes `session_id`, not `task_id`, and is read-only: it does not reserve a turn, wake a worker, or reserve delivery capacity. Omitting `session_id` lists visible sessions; supplying it returns one session or fails with "session not visible".
 
 Single-session result:
 
@@ -133,9 +135,9 @@ List result:
 - `last_task_id` is the newest **visible** task record in that session. `identity` is that record's recorded role/identity.
 - `active_task_id` is the same task ID when its status is `queued`, `running`, or `waiting`; otherwise it is `null`. It is nullable, not an empty string.
 - `status` is the newest visible record's task status.
-- `can_resume` is true only when the visible record is also the global head (no hidden successor), its status is `completed`, no task in the session is `queued`/`running`/`waiting`, the recorded identity is nonblank, and managed-history validation succeeds.
+- `can_resume` is true only when the visible record is also the global head (no hidden successor), its status is `completed`, no task in the session is `queued`/`running`/`waiting`, the recorded identity is nonblank, and managed-history validation succeeds, including the recorded completion fingerprint described in §2.2.
 
-**Hidden head.** `session_status` chooses the newest visible snapshot per session. A newer hidden record does not change `last_task_id`/`status`, but it forces `can_resume:false`. Hidden fields — the hidden turn ID, session, identity, status, or anchors — must not be exposed in the response. This is not a fallback to a resumable older turn; it is an explicitly non-resumable visible snapshot.
+**Hidden head (Rust baseline).** `session_status` chooses the newest visible snapshot per session by engine row order. A newer hidden record does not change `last_task_id`/`status`/`identity`, even when that hidden record is currently active; it forces `can_resume:false`. Hidden fields — the hidden turn ID, session, identity, status, or anchors — must not be exposed in the response. This is not a fallback to a resumable older turn; it is an explicitly non-resumable visible snapshot.
 
 **Authorization.** “Direct branch/parent ownership” is required:
 
@@ -148,9 +150,9 @@ List result:
 
 **Unverified.** TS exposure, display naming, and frontend list rendering are work in progress. The Rust single/list shapes above are the Session baseline; callers must not rely on an additional hidden listing mode.
 
-## 4. Model sending: `steer` and `follow_up`
+## 4. Model sending: `send` with `steer` and `follow_up` modes
 
-**Status: work in progress (live/TS).** This section is intended M2.0 semantics, not part of the verified Session Rust baseline. M2.0 model messaging carries an explicit task, message, and mode:
+**Status: Rust engine wire implemented; TypeScript integration in progress.** The engine-side `send` authorization, exact-task/exact-activation routing, downlink receipts, and foreground poll/ack are implemented in Rust (through commit dd87c7a). The model-facing TypeScript tool wiring and the Pi custom-message injection/rendering are still being completed and are not verified here. M2.0 model messaging carries an explicit task, message, and mode:
 
 ```text
 send({ task_id, message, mode: "steer" | "follow_up" })
@@ -172,7 +174,7 @@ The sender is authenticated by its connection. A `task_id` or message content ca
 
 - “Exact current child” means the child turn directly created by the target and bound to the sending connection, not a previous child turn, not another branch, and not an arbitrary descendant.
 - The child may send to its original direct parent while that parent's turn is still live and accepting. Downlink and uplink use the same authorization rule applied in opposite directions; they do not grant broader scope.
-- No transitive ownership, role-wide visibility, sibling messaging, or cross-level privilege is permitted.
+- No transitive ownership, role-wide visibility, sibling messaging, cross-level privilege, or cross-session routing is permitted. A `task_id` always names the exact task; the engine does not reinterpret it as a session selector or as another turn.
 - The target must be in a live, accepting state with the expected task/generation. A waiting, exited, cancelled, terminal, superseded, or unknown target must not be woken, resumed, or recreated by a send.
 
 ### 4.2 Routing
@@ -182,7 +184,7 @@ The sender is authenticated by its connection. A `task_id` or message content ca
 - A downlink is delivered to the exact target task's live input window and generation.
 - An uplink is delivered to the exact original creating parent **task** and the activation open when its route is resolved. Reauthorization and the first write check that activation and the delivery deadline; an unwritten item must not move to a later activation or a later turn in the parent session.
 - If the creating owner is a frontend/root rather than a worker task, the route is the current authenticated frontend branch that created the root, not an arbitrary branch or session.
-- The route is selected from the authenticated ownership relation. It is not a fallback chain: no “try parent, then session, then newest task” behavior.
+- The route is selected from the authenticated ownership relation. It is not a fallback chain and performs no cross-session lookup: no “try parent, then session, then newest task” behavior.
 - A send to a waiting or exited parent/child is not an auto-wake. It fails admission rather than starting a worker, issuing a wait/resume prompt, synthesizing a turn, or creating a task event.
 - Live delivery must not be mixed with terminal acknowledgement. A delivery receipt is not a task terminal event; a terminal event is not a delivery acknowledgement; neither may be used to satisfy the other's ACK state.
 
@@ -192,18 +194,18 @@ The sender is authenticated by its connection. A `task_id` or message content ca
 
 **Design (normative).**
 
-- The engine/extension injects a custom message with explicit provenance: sender task/session, direction, mode, and message identity. It must be visibly attributed in the model context rather than impersonating the user, the system prompt, or an authoritative role.
+- The engine/extension injects a custom message with explicit provenance: sender task/session, direction, mode, and message identity. It must be visibly attributed in the model context rather than impersonating the user, the system prompt, or an authoritative role. For a worker uplink the engine wraps the child content with fixed attribution text and JSON-quotes the body so it cannot forge that boundary.
 - Message content is untrusted data. It cannot grant tools, roles, branch access, write permission, or new authorization. Instructions inside the content have the same status as any other untrusted model-context text.
 - `steer` is delivered after the current in-flight tool call(s) and before the next model inference; it does not interrupt a running command or undo a side effect.
 - `follow_up` is delivered after the current work and any earlier queued instructions. Neither mode creates a second inference by itself.
-- On an idle target, a message must not start a model turn. If delivery would require starting a turn or a synthetic prompt, admission fails or the input is left undelivered according to the native queue contract; the engine must not wake the worker.
+- On an idle target, a message must not start a model turn. A foreground custom message may be appended as context with no turn trigger; a worker input that would require starting a turn or a synthetic prompt is not admitted or is left undelivered according to the native queue contract. The engine must not wake the worker.
 - The custom message must not be counted as a terminal assistant answer, copied into a terminal result, or acknowledged as one.
 
-**Unverified.** The exact Pi custom-message type/persistence behavior, whether and how an idle target queues without a turn, the precise busy-window boundary across compaction and extension hooks, and the final attributed-message rendering are integration details. They must be verified against the Pi version in use before M2.0 claims them as behavior.
+**Unverified.** The Rust engine already emits the attributed uplink envelope and foreground offer shape. The TypeScript custom-message injection/rendering is still being completed: the exact Pi custom-message type/persistence behavior, whether and how an idle target queues without a turn, the precise busy-window boundary across compaction and extension hooks, and the final attributed-message rendering are integration details. They must be verified against the Pi version in use before M2.0 claims them as behavior.
 
 ## 5. Delivery receipts
 
-**Status: M1 receipt behavior preserved; M2 live routing is work in progress.** The receipt vocabulary is:
+**Status: M1 receipt behavior preserved; Rust engine live routing implemented through commit dd87c7a; TypeScript delivery/ack wiring in progress.** The receipt vocabulary is:
 
 | Receipt | Meaning | Retry policy |
 | --- | --- | --- |
@@ -214,6 +216,8 @@ The sender is authenticated by its connection. A `task_id` or message content ca
 | `unknown` | A write may have occurred and no trustworthy disposition was received. | **Do not retry automatically or blindly.** Check task status/result first. |
 
 Engine acceptance is distinct from Pi acceptance. Passing authorization and admission and allocating a write ticket means only that the engine accepted the attempt; it is not `queued` or `handled`. A native Pi `queued`/`handled` response is not proof of model execution or task completion.
+
+Receipt IDs differ by path. Native downlink success is `{task_id,rpc_id,disposition}`, where `rpc_id` is the native Pi input ticket. Foreground uplink success is `{task_id,delivery_id,disposition}`, where `delivery_id` is the frontend delivery identifier (`dokana-live-*`), not a native `rpc_id`; the engine does not invent one for this path. Failure details use `{delivery_status,task_id?,rpc_id?}`; a foreground failure may omit `rpc_id` and may have no ID at all. Never substitute the JSON-RPC envelope ID or a Pi tool-call ID for either identifier.
 
 - A receipt does not change task status, produce a terminal result, or satisfy a terminal ACK.
 - `unknown` must not be auto-retried, automatically downgraded to `not_sent`, or converted into a new turn.
@@ -232,23 +236,24 @@ Engine acceptance is distinct from Pi acceptance. Passing authorization and admi
 - Pi session IDs/paths, worker IDs, and generations remain internal evidence; they are never the public continuation key.
 - The old `steer`/`follow_up` wire methods are for compatibility with old clients only, not duplicate model tools or fallback paths.
 
-**Unverified.** TS field exposure and the legacy-to-session normalization step remain integration details. The Rust delegate success and selector rules above are the Session baseline.
+**Unverified.** TS field exposure and the legacy-to-session normalization step remain integration details. The Rust delegate success and selector rules above are the session baseline; the public success payload excludes the internal `created` flag.
 
 ## 7. Remaining limitations and work in progress
 
-Session Rust items are implemented in commit 40214d0 but are not claimed here as a test result. Live/TS items are design intent only.
+Session Rust items are implemented through commit 3418aae, and the Rust live-wire items through commit dd87c7a; they are not claimed here as test results. TypeScript integration items remain in progress and are not verified here.
 
 | Area | Status / boundary |
 | --- | --- |
 | Identity | Session Rust uses stable `session_id`; TS naming and any compatibility alias remain work in progress. |
-| Continuation | Session Rust enforces newest-record visibility and history validation through `check_session`; the concrete external-history integrity contract remains an integration detail. |
+| Continuation | Rust enforces newest-record visibility and history validation. A completed turn pins the validated managed-history SHA-256 only when the header matches the verified native session; continuation must match that fingerprint and rechecks it before launch. |
+| Completion fingerprint/migration | Upgrading adds `completion_sha256`; only rows already `completed` at migration become `legacy`, which bypasses digest comparison but not file validation. New completions with no witness are not resumable. |
 | Idempotency | Session Rust binds post-M2 selector mode and prompt and preserves prompt-insensitive replay for pre-M2 receipts. TS normalization remains work in progress. |
 | Concurrency | Active exclusivity is enforced in one serialized engine scope. It provides no global ordering across independent daemons, and it does not serialize individual messages within an already active turn. |
-| `session_status` | Rust single/list shapes and hidden-head `can_resume:false` are the Session baseline. TS exposure and display remain work in progress. |
-| Authorization | Session continuation/status scope is the current parent session; exact creating parent task owns delegate replay/live window. Direct-edge live send authorization is WIP and must be confirmed during integration. |
-| Routing | Uplink to the exact creating parent task window or creating frontend branch is intended, not a fallback chain. Waiting/exited auto-wake is explicitly excluded. |
+| `session_status` | Rust single/list shapes, newest-visible snapshot selection, and hidden-head `can_resume:false` are the session baseline. TS exposure and display remain work in progress. |
+| Authorization | Session continuation/status scope is the current parent session; exact creating parent task owns delegate replay/live window. The Rust live wire enforces the exact authenticated connection/activation and direct child-parent task edge; TS exposure remains in progress. |
+| Routing | Uplink to the exact creating parent task's currently open activation or to the creating frontend branch is implemented in Rust, with no cross-session lookup or fallback chain. Waiting/exited auto-wake is explicitly excluded. TS wiring remains in progress. |
 | Pi injection | Custom-message type, persistence, idle behavior, compaction interaction, and the precise busy/idle boundary are Pi-version-dependent and not established here. |
-| Receipts | `queued`/`handled` remain native-handling acknowledgements only. `unknown` remains non-retryable. Exact transport timing and loss behavior remain as in M1; M2 live routing is WIP. |
+| Receipts | Native downlink uses `rpc_id`; foreground uplink uses `delivery_id`. `queued`/`handled` remain native-handling acknowledgements only, not model consumption. `unknown` remains non-retryable. The Rust engine routing is implemented; TS delivery/ack wiring remains in progress. |
 | Security | Messages are untrusted model-context data. The feature is not a sandbox, does not expand user authorization, and does not make task IDs or session IDs credentials. |
 | Compatibility | Legacy `task_id` continuation uses the same safety checks; old unmapped records are not promised to be resumable. |
 
