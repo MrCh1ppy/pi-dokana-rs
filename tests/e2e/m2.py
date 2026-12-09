@@ -334,10 +334,13 @@ def backend(binary, engine):
             return 'review in progress'
         delivered = single(users, up)
         assert edge['child'] in delivered and 'child' in delivered.lower(), delivered
+        if len(parent) == 4:
+            print('pre-terminal parent model context:', delivered, flush=True)
         if len(parent) in (4, 5):
             return h.tool(f'wait_{len(parent)}', 'wait', task_id=edge['child'])
         assert len(parent) == 6 and last.get('tool_call_id') == 'wait_5', last
         assert json.loads(h.text(last))['task_id'] == edge['child'] and 'sector finished' in h.text(last), last
+        print('separate terminal wait result:', h.text(last), flush=True)
         return 'parent complete'
 
     with h.launch(binary, reply, [h.FRONTEND], engine, role_check=roles) as pi, h.observe(pi) as (rpc, _):
@@ -348,6 +351,7 @@ def backend(binary, engine):
                 assert not pi.errors, pi.diagnostics()
                 return True if status['status'] == 'waiting' and not status['accepting_messages'] else None
             h.until('parent parked while child still active', waiting, pi.diagnostics)
+            assert edge['up']['rpc_id'] != edge['down']['rpc_id'], edge
             parked.set()
             msg = h.until('parked parent send refusal', lambda: h.saved_tool_result(pi, 'late'), pi.diagnostics)
             assert msg['isError'] and msg['details']['delivery_status'] == 'not_sent', msg

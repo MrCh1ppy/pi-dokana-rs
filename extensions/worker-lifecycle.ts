@@ -8,20 +8,29 @@ export const workerPeer = (): Extract<Peer, { kind: "worker" }> => ({
 });
 
 /** Report hook invocations, not task state. No queue inspection, retries or continuation. */
-export function registerWorkerLifecycle(pi: ExtensionAPI) {
-  if (process.env.DOKANA_INPUT_BOUNDARIES !== "1") return;
-  const peer = engineClient(workerPeer);
+export function registerWorkerLifecycle(pi: ExtensionAPI, peer = engineClient(workerPeer)) {
+  let owner: Awaited<ReturnType<typeof peer.bind>> | undefined;
+  const activeClient = () => {
+    if (!owner?.current()) throw new Error("Dokana: no active worker transport");
+    return owner;
+  };
+  if (process.env.DOKANA_INPUT_BOUNDARIES !== "1") return activeClient;
   let sequence = 0;
   let activation: number | undefined;
   pi.on("agent_start", async () => {
     activation = undefined;
-    const issued = object(await peer.call("input_open", { version: 1, sequence: ++sequence }))?.activation;
+    owner = undefined;
+    const socket = await peer.bind();
+    const issued = object(await socket.call("input_open", { version: 1, sequence: ++sequence }))?.activation;
     if (typeof issued !== "number" || !Number.isSafeInteger(issued) || issued <= 0) throw new Error("Invalid activation ACK");
     activation = issued;
+    owner = socket;
   });
   pi.on("agent_before_settle", async () => {
     if (activation === undefined) throw new Error("Missing activation ACK");
-    await peer.call("input_fence", { version: 1, sequence: ++sequence, activation });
+    const socket = activeClient();
+    owner = undefined;
+    await socket.call("input_fence", { version: 1, sequence: ++sequence, activation });
   });
-  pi.on("session_shutdown", () => peer.close());
+  return activeClient;
 }

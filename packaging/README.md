@@ -46,4 +46,6 @@ pi --no-extensions --no-builtin-tools --no-mcp --no-approve -e "$pkg/extensions/
 
 不要在同一会话同时加载普通入口和专用 Alfred 入口。`worker-bridge.ts` 只由引擎用于启动专员。
 
+专用 Alfred 入口提供 `delegate`、`task_status`、`session_status`、统一的 `send`、`cancel` 及工作区工具。委派可用 `delegate({role,prompt})` 新建会话，或用 `delegate({session_id,prompt})` 恢复稳定专员会话；成功回执包含 `task_id`、`request_id`、`session_id`。`send({task_id,message,mode})` 的 `mode` 为 `"steer"` 或 `"follow_up"`。专员也可用 `send` 向直属父任务报告进度；其原有只读/写入工具不变，但不会获得委派、等待、状态查询或取消能力。进度消息只追加上下文或进入指定繁忙队列，不会在空闲时启动新回合。详细语义见[扩展说明](../extensions/README.md)。
+
 默认使用包内 `bin/dokana-engine`、`extensions/worker-bridge.ts` 和 `prompts/`，引擎从 `PATH` 调用 `pi`。仍可显式设置 `DOKANA_ENGINE`、`DOKANA_WORKER_EXTENSION` 和 `DOKANA_PI`（建议用绝对路径）。已有作用域守护进程继续使用启动时的环境；验证新的路径或环境设置时请使用新的 Pi 会话 ID。

@@ -58,13 +58,22 @@ cargo build --offline --locked
 python3 tests/e2e/m2.py direct
 python3 tests/e2e/m2.py sessions
 python3 tests/e2e/m2.py backend
+python3 tests/e2e/m2.py abort-steer
+python3 tests/e2e/m2.py abort-follow-up
 ```
 
 - `direct`: Alfred delegates to Explorer and sends a steer and a follow-up while Explorer's first model response is held. The steer includes the returned task ID; Explorer uses that ID in its own `send`. A second gate prevents completion until an explicit foreground probe sees the attributed progress once. The driver also checks for an unsolicited idle model request across a bounded 1.25 s window. The final foreground probe must contain two separate messages (progress and terminal), and only the terminal payload may appear in the task's durable event row. These checks inspect the provider's actual request bodies, not just Pi's event display.
 - `sessions`: Direct Alfred creates Explorer S1/T1, queries `session_status`, continues via `delegate({session_id,prompt})`, then creates an independent Explorer S2. Checks IDs from model-visible tool replies, status, fresh processes, prior history on T2, and no inherited conversation on S2.
 - `backend`: an authenticated RPC seeds a worker Alfred using `spec.identity`; after that, the real parent and child call `send` with the **child** task ID in both directions. Gates hold the recipient active until its sender has a receipt. The child's report must reach the parent's next request, not be injected into the child. After the parent parks in `wait`, the child's second uplink must be `not_sent`; normal terminal wait/wake must still finish the parent.
 
-These commands are acceptance criteria, not a record of passing M2 integration. A pre-M2 extension fails the provider tool-set check rather than falling back to M1 calls.
+- `abort-steer` and `abort-follow-up`: abort the busy foreground after a queued uplink receipt, try to navigate before another inference, then check real sibling provider requests and persisted entries for leaks.
+
+Pi 1.8.0 loopback observations with the M2 extensions (all five cases passed):
+
+| Case | Tasks and receipts | Before completion | Separate terminal observation |
+|---|---|---|---|
+| Backend worker pair | Alfred `53b17940df8efe0c597e4c003daeb04fb9993dd46effeec60f16c43d83feb681`, Explorer `da09e4bd0f612d0a1ed0dc06520a3bd1e3d8329c50dbac7e571229f81300326c`; down `dokana-input-5`, up `dokana-input-6` | Parent provider context contained `sector note 381` attributed to the child. Later `send` to the parked parent returned `not_sent`. | Parent's terminal `wait` result for the child ended with `sector finished`. |
+| Direct frontend | Explorer `12ff94b9f1812390aace1cf63df069bce87d8f633c30e1f34ac7773b2f8e3148`; down `dokana-input-3` and `dokana-input-4`, up `dokana-live-1` (no native `rpc_id`) | Explicit probe saw `sample-714 halfway` exactly once while the child was held, with no unsolicited foreground turn. | Separate completed task result contained `initial response`, `adjustment complete`, and `final verdict 927` in order. |
 
 ### M1.1 phase 2 receipts
 

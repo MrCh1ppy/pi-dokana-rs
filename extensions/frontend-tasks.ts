@@ -1,13 +1,12 @@
-import { DeliveryError, interrupted } from './live-receipt.ts';
 import { resultText } from "./task-result.ts";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import { FrontendLive, type FrontendLiveOptions } from "./frontend-live.ts";
 import { SPECIALIST_ROLES, cancelTool, delegateTool, delegation, engineClient, object, requestId, result,
-  statusTool, syncHistory, text, unpackEvent, type Peer, type TaskEvent } from "./shared.ts";
+  send, sendTool, sessionStatusTool, statusTool, syncHistory, text, unpackEvent, type Peer, type TaskEvent } from "./shared.ts";
 
 const REQUEST = "dokana:request", RESULT = "dokana:result";
 
@@ -72,24 +71,32 @@ function branchTasks(ctx: ExtensionContext) {
   return { anchors, tasks };
 }
 
+type LiveController = Pick<FrontendLive, "start" | "rotate" | "close" | "hasPending" | "delegate">;
 type Front = {
   ctx: ExtensionContext;
   client: ReturnType<typeof engineClient>;
+  live?: LiveController;
   timer?: ReturnType<typeof setInterval>;
   polling?: boolean;
   deferred?: TaskEvent;
   error?: string;
 };
 
-export function registerFrontendTasks(pi: ExtensionAPI, { specialistMessages = false,
-  createClient = (ctx: ExtensionContext) => engineClient(() => discover(ctx)) } = {}) {
+export function registerFrontendTasks(pi: ExtensionAPI, {
+  createClient = (ctx: ExtensionContext) => engineClient(() => discover(ctx)),
+  liveUplink = true,
+  coordinatorTools = true,
+  createLive = (options: FrontendLiveOptions): LiveController => new FrontendLive(pi, options),
+} = {}) {
   let active: Front | undefined;
 
   function close() {
     if (!active) return;
-    clearInterval(active.timer);
-    active.client.close();
+    const front = active;
     active = undefined;
+    clearInterval(front.timer);
+    front.live?.close();
+    front.client.close();
   }
 
   function start(ctx: ExtensionContext) {
@@ -97,6 +104,10 @@ export function registerFrontendTasks(pi: ExtensionAPI, { specialistMessages = f
     if (!ctx.sessionManager.getSessionFile()) return;
     const front: Front = { ctx, client: createClient(ctx) };
     active = front;
+    if (liveUplink) {
+      front.live = createLive({ ctx, client: front.client, anchors: () => branchTasks(ctx).anchors });
+      front.live.start();
+    }
     front.timer = setInterval(() => void poll(front), 500);
     front.timer.unref();
   }
@@ -147,8 +158,13 @@ export function registerFrontendTasks(pi: ExtensionAPI, { specialistMessages = f
   }
 
   pi.on("session_shutdown", close);
+  const rotate = () => active?.live?.rotate();
+  pi.on("session_tree", rotate);
+  pi.on("session_before_tree", rotate);
+  pi.on("session_before_switch", rotate);
+  pi.on("session_before_fork", rotate);
   const guard = () => active?.deferred ? { cancel: true } : undefined;
-  pi.on("session_before_tree", guard);
+  pi.on("session_before_tree", () => active?.deferred || active?.live?.hasPending() ? { cancel: true } : undefined);
   pi.on("session_before_switch", guard);
   pi.on("session_before_fork", guard);
   pi.on("before_agent_start", (event) => {
@@ -164,11 +180,12 @@ export function registerFrontendTasks(pi: ExtensionAPI, { specialistMessages = f
   }
 
   pi.registerTool({ ...delegateTool(SPECIALIST_ROLES), executionMode: "sequential",
-    description: "Queue work for a specialist. New task: pass only role and prompt. Do not include task_id. Continue a task: also pass the actual task_id returned for the latest completed task with the same role on this branch. Never use a placeholder. Results arrive as background messages.",
+    description: "Queue specialist work. New session: role and prompt only. Continue a stable session: session_id and prompt only; the recorded role is recovered with session_status. Legacy continuation: the same role, latest completed task_id, and prompt. Selectors never grant cross-branch access. Results arrive as background messages.",
     async execute(callId, input, signal, _update, ctx) {
       const client = clientFor(ctx), manager = ctx.sessionManager, session = manager.getSessionId();
       const request_id = requestId(ctx, callId, "delegate");
-      const params = await delegation(ctx, SPECIALIST_ROLES, input);
+      const params = await delegation(ctx, SPECIALIST_ROLES, input, async (session_id) =>
+        client.call("session_status", { session_id, anchors: [...branchTasks(ctx).anchors] }, signal));
       signal?.throwIfAborted();
       if (params.task_id !== undefined && !branchTasks(ctx).tasks.has(params.task_id)) {
         throw new Error("Dokana: task is not on this branch");
@@ -181,9 +198,15 @@ export function registerFrontendTasks(pi: ExtensionAPI, { specialistMessages = f
       if (!anchor) throw new Error("Dokana: could not record branch anchor");
       syncHistory(ctx);
       const { anchors } = branchTasks(ctx);
-      const reply = object(await client.call("delegate", { request_id, ...params, anchor, anchors: [...anchors] }, signal));
-      const task_id = text(reply?.task_id, "task_id");
-      return { ...result({ task_id, request_id }), details: { task_id, request_id, session, anchor } };
+      if (active?.client !== client) throw new Error("Dokana: frontend session changed");
+      const request = { request_id, ...params, anchor, anchors: [...anchors] };
+      const reply = object(active.live ? await active.live.delegate(anchor, request, signal) :
+        await client.call("delegate", request, signal));
+      const task_id = text(reply?.task_id, "task_id"), session_id = text(reply?.session_id, "session_id");
+      const returnedRequest = text(reply?.request_id, "request_id");
+      if (returnedRequest !== request_id) throw new Error("Dokana: delegate returned a different request_id");
+      const receipt = { task_id, request_id: returnedRequest, session_id };
+      return { ...result(receipt), details: { ...receipt, session, anchor } };
     },
   });
   pi.registerTool({ ...statusTool,
@@ -197,6 +220,15 @@ export function registerFrontendTasks(pi: ExtensionAPI, { specialistMessages = f
       return result(await client.call("task_status", { anchors: [...anchors] }, signal));
     },
   });
+  if (coordinatorTools) pi.registerTool({ ...sessionStatusTool,
+    description: "Read one visible stable specialist session by session_id, or omit it to list sessions on this branch. Identity and can_resume are snapshots; delegation remains engine-authoritative.",
+    async execute(_id, { session_id }, signal, _update, ctx) {
+      const client = clientFor(ctx), { anchors } = branchTasks(ctx);
+      const params = { ...(session_id === undefined ? {} : { session_id: text(session_id, "session_id") }),
+        anchors: [...anchors] };
+      return result(await client.call("session_status", params, signal));
+    },
+  });
   pi.registerTool({ ...cancelTool,
     description: "Request cancellation of a task on the current branch.",
     async execute(callId, { task_id }, signal, _update, ctx) {
@@ -205,32 +237,13 @@ export function registerFrontendTasks(pi: ExtensionAPI, { specialistMessages = f
       return result(await client.call("cancel", { task_id, request_id: requestId(ctx, callId, "cancel") }, signal));
     },
   });
-  if (specialistMessages) {
-    for (const { name, label, description } of [
-      { name: "steer", label: "Steer specialist",
-        description: "Queue an authorized correction for a running specialist task on this branch, after its current assistant turn and tool calls and before its next model call. This does not cancel an in-flight tool or undo changes." },
-      { name: "follow_up", label: "Follow up with specialist",
-        description: "Queue authorized additional work for a running specialist task on this branch, to be delivered after its current work and any steering messages. For a completed task, use delegate with its latest completed task_id and the same role instead." },
-    ] as const) {
-      pi.registerTool({ name, label, description,
-        parameters: Type.Object({ task_id: Type.String({ minLength: 1 }), message: Type.String({ minLength: 1 }) },
-          { additionalProperties: false }),
-        async execute(_callId, input, signal, _update, ctx) {
-          let submitted = false;
-          try {
-            const client = clientFor(ctx), { anchors } = branchTasks(ctx);
-            const task_id = text(input.task_id, "task_id"), message = text(input.message, "message");
-            signal?.throwIfAborted();
-            syncHistory(ctx);
-            submitted = true;
-            return result(await client.call(name, { task_id, message, anchors: [...anchors] }, signal));
-          } catch (error) {
-            const failure = error instanceof DeliveryError ? error : interrupted(input.task_id, submitted);
-            return { isError: true, content: [{ type: 'text' as const, text: failure.message }], details: failure.details };
-          }
-        },
+  if (coordinatorTools) pi.registerTool({ ...sendTool,
+    description: "Send a live message to an exact running specialist task on this branch. mode steer applies before the next model call; follow_up is ordered after current work and steering. Neither mode cancels tools, expands authorization, or wakes a waiting/finished task. queued or handled is not model execution.",
+    async execute(_callId, input, signal, _update, ctx) {
+      return send(() => clientFor(ctx), input, signal, {
+        anchors: [...branchTasks(ctx).anchors], beforeSend: () => syncHistory(ctx),
       });
-    }
-  }
+    },
+  });
   return { start, close };
 }

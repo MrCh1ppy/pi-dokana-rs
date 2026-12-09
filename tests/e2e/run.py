@@ -1214,7 +1214,9 @@ def steer_follow_up(binary, engine, *, package=None):
                 error="message not sent: target task is completed, not running")
             rpc("steer", task_id="0" * 64, message="missing", request_id="m1-missing", anchors=[anchor],
                 error="message not sent: target task not found")
-        invoke("two", "follow_up", tasks["two"], error="Dokana: message not sent: target task is completed, not running")
+        # Unlike legacy follow_up above, unified send checks the physical
+        # creator address first. The completed task no longer has one.
+        invoke("two", "follow_up", tasks["two"], error="Dokana: message not sent: task belongs to another foreground connection")
         with journal(pi) as db:
             assert db.execute("SELECT status FROM tasks WHERE id IN (?,?)", (tasks["one"], tasks["two"])).fetchall() == [
                 ("completed",), ("completed",)

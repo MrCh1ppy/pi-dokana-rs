@@ -1,6 +1,6 @@
 # 修改 Dokana 插件后：本地开发、打包与接入 Pi
 
-普通 Pi 使用 `extensions/plugin.ts`，只增加 `delegate`、`task_status` 和 `cancel`，不替换 Pi 的模型、提示词或原有工具。`extensions/frontend.ts` 是专用 Alfred 入口，不能和普通入口在同一会话中加载；`extensions/worker-bridge.ts` 由引擎启动专员时加载，不需要手动挂载。本文以普通 Pi 为主，Alfred 的配置和启动方式见[安装包说明](README.md#使用方式)。
+普通 Pi 使用 `extensions/plugin.ts`，只增加 `delegate`、`task_status` 和 `cancel`，不替换 Pi 的模型、提示词或原有工具，也不增加 `send`/`session_status`。`extensions/frontend.ts` 是专用 Alfred 入口，不能和普通入口在同一会话中加载；它提供稳定 `session_id` 委派/查询和统一的 `send({task_id,message,mode})`。`extensions/worker-bridge.ts` 由引擎启动专员时加载，不需要手动挂载；叶专员仅增加向直属父任务上行的 `send`，保留原有角色工具。本文以普通 Pi 为主，Alfred 的配置和启动方式见[安装包说明](README.md#使用方式)。
 
 需要 Pi 1.8.x（下文按 1.8.0 的 CLI 文档说明），正式归档用于 **Linux x86-64（glibc）**。构建机需要 Rust/Cargo、Node.js/npm 和打包脚本使用的 Bash；使用已解包的归档不需要 Cargo 或再跑 `npm install`。Pi 及模型凭据不随包提供。
 

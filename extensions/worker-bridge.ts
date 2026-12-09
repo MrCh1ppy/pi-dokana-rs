@@ -7,11 +7,18 @@ import { presentResult } from "./task-result.ts";
 import { Type } from "typebox";
 import { registerWorkerLifecycle, workerPeer } from "./worker-lifecycle.ts";
 import { SPECIALIST_ROLES, WRITE_ROLES, delegateTool, delegation, engineClient, isEventId, lastAssistant,
-  lockRole, object, requestId, result, syncHistory, text, unpackEvent, workerRole, type EventId } from "./shared.ts";
+  lockRole, object, requestId, result, send, sendTool, sessionStatusTool, syncHistory, text, unpackEvent,
+  workerRole, type EventId } from "./shared.ts";
 
 export default function (pi: ExtensionAPI) {
   const role = workerRole(process.env.DOKANA_IDENTITY);
-  registerWorkerLifecycle(pi);
+  const peer = workerPeer();
+  // Input-window ownership is connection-bound in the engine. Lifecycle
+  // boundaries and every worker RPC (especially send) must share this client.
+  const client = engineClient(() => peer);
+  const activeClient = registerWorkerLifecycle(pi, client);
+  pi.on("session_shutdown", () => client.close());
+
   if (role !== "alfred") {
     const coding = role ? [createReadToolDefinition, createGrepToolDefinition, createFindToolDefinition,
       createLsToolDefinition].map((create) => create(process.cwd())) : [];
@@ -21,13 +28,17 @@ export default function (pi: ExtensionAPI) {
     // Workers start with --no-builtin-tools. Register only this role's native tools.
     const tools: ToolDefinition<any, any>[] = [...coding, ...write];
     for (const tool of tools) pi.registerTool(tool);
-    lockRole(pi, tools.map(({ name }) => name), role);
+    pi.registerTool({ ...sendTool,
+      description: "Report live progress to your direct parent using your exact current task_id from trusted startup context. Sibling and cross-level task IDs are not authorized. A receipt is not parent action or task completion.",
+      async execute(_callId, input, signal) {
+        return send(activeClient, input, signal, { ownTask: peer.worker_id });
+      },
+    });
+    lockRole(pi, [...tools.map(({ name }) => name), "send"], role, undefined, peer.worker_id);
     return;
   }
 
   // Existing engine-launched Alfred tasks still coordinate through wait.
-  const peer = workerPeer();
-  let client = engineClient(() => peer);
   const acked = new Set<EventId>();
 
   pi.on("tool_call", (_call, ctx) => {
@@ -59,25 +70,26 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.on("session_start", async (_event, ctx) => {
-    client.close();
-    client = engineClient(() => peer);
     acked.clear();
     await ackReceipts(ctx, ctx.sessionManager.getBranch());
   });
-  pi.on("session_shutdown", () => client.close());
   pi.on("turn_end", async ({ toolResultEntryIds }, ctx) => {
     await ackReceipts(ctx, toolResultEntryIds.map((id) => ctx.sessionManager.getEntry(id)));
   });
   pi.on("agent_settled", async (_event, ctx) => { await ackReceipts(ctx, ctx.sessionManager.getBranch()); });
-  lockRole(pi, ["delegate", "wait"], role);
+  lockRole(pi, ["delegate", "wait", "session_status", "send"], role, undefined, peer.worker_id);
 
   pi.registerTool({ ...delegateTool(SPECIALIST_ROLES),
-    description: "Queue new work or continue a completed assignment with the same specialist. Use the returned request_id with wait.",
+    description: "Queue new work, continue a stable session with session_id and prompt, or use the legacy same-role completed task_id selector. Use the returned request_id with wait.",
     async execute(callId, input, signal, _update, ctx) {
       const request_id = requestId(ctx, callId, "delegate");
-      const params = await delegation(ctx, SPECIALIST_ROLES, input);
+      const params = await delegation(ctx, SPECIALIST_ROLES, input,
+        (session_id) => client.call("session_status", { session_id }, signal));
       const reply = object(await client.call("delegate", { request_id, ...params }, signal));
-      return result({ task_id: text(reply?.task_id, "task_id"), request_id });
+      const task_id = text(reply?.task_id, "task_id"), session_id = text(reply?.session_id, "session_id");
+      const returnedRequest = text(reply?.request_id, "request_id");
+      if (returnedRequest !== request_id) throw new Error("Dokana: delegate returned a different request_id");
+      return result({ task_id, request_id: returnedRequest, session_id });
     },
   });
   pi.registerTool({
@@ -104,6 +116,19 @@ export default function (pi: ExtensionAPI) {
       if (body?.waiting === true && body.terminate === true) return result(body, true);
       if (body?.empty === true) return result(body);
       throw new Error("Dokana: invalid wait reply");
+    },
+  });
+  pi.registerTool({ ...sessionStatusTool,
+    description: "Read one stable specialist session by session_id, or omit it to list visible sessions. can_resume is advisory; the engine authorizes each continuation.",
+    async execute(_id, { session_id }, signal) {
+      return result(await client.call("session_status",
+        session_id === undefined ? {} : { session_id: text(session_id, "session_id") }, signal));
+    },
+  });
+  pi.registerTool({ ...sendTool,
+    description: "Send a live message to an exact running direct child task, or use your trusted current task_id for a parent uplink. mode steer or follow_up is required. Neither mode cancels tools or expands access.",
+    async execute(_id, input, signal) {
+      return send(activeClient, input, signal);
     },
   });
 }

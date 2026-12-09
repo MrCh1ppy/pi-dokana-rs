@@ -7,7 +7,7 @@ export default function (pi: ExtensionAPI) {
   registerWorkspaceTools(pi);
   // Pi starts with --no-builtin-tools, so register the native shell tool explicitly.
   pi.registerTool(createBashToolDefinition(process.cwd()));
-  lockRole(pi, ["delegate", "task_status", "cancel", "steer", "follow_up", "ls", "find_exact", "read", "bash"], "alfred", async (ctx) => {
+  lockRole(pi, ["delegate", "task_status", "session_status", "cancel", "send", "ls", "find_exact", "read", "bash"], "alfred", async (ctx) => {
     tasks.close();
     try {
       // Load inside session_start so missing/broken model code cannot disable the extension itself.
@@ -18,5 +18,5 @@ export default function (pi: ExtensionAPI) {
     }
     tasks.start(ctx);
   });
-  const tasks = registerFrontendTasks(pi, { specialistMessages: true });
+  const tasks = registerFrontendTasks(pi);
 }

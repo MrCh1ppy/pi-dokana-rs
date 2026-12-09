@@ -19,25 +19,56 @@ export function workerRole(value: unknown) {
 export function delegateTool(roles: readonly SpecialistRole[]) {
   return {
     name: "delegate", label: "Delegate",
-    parameters: Type.Object({ role: Type.Union(roles.map((role) => Type.Literal(role))),
+    parameters: Type.Object({
+      role: Type.Optional(Type.Union(roles.map((role) => Type.Literal(role)))),
       prompt: Type.String({ minLength: 1 }),
-      task_id: Type.Optional(Type.String({ minLength: 1, description: "Latest completed task to continue with the same role; omit for new work." })),
+      session_id: Type.Optional(Type.String({ minLength: 1, description: "Stable specialist session to continue; omit role and task_id." })),
+      task_id: Type.Optional(Type.String({ minLength: 1, description: "Legacy latest completed task selector; requires the same role and excludes session_id." })),
     }, { additionalProperties: false }),
   };
 }
 export async function delegation(ctx: ExtensionContext, roles: readonly SpecialistRole[],
-  input: { role: unknown; prompt: unknown; task_id?: unknown }) {
-  const identity = roles.find((role) => role === input.role);
-  if (!identity) throw new Error(`Dokana: delegate role must be one of ${roles.join(", ")}`);
-  const prompt = text(input.prompt, "prompt").trim();
+  input: { role?: unknown; prompt: unknown; session_id?: unknown; task_id?: unknown },
+  recoverSession?: (session_id: string) => Promise<unknown>) {
   const task_id = input.task_id === undefined ? undefined : text(input.task_id, "task_id");
+  const session_id = input.session_id === undefined ? undefined : text(input.session_id, "session_id");
+  if (task_id !== undefined && session_id !== undefined) {
+    throw new Error("Dokana: delegate accepts only one of session_id or task_id");
+  }
+  let identity: SpecialistRole | undefined;
+  if (session_id !== undefined) {
+    if (input.role !== undefined) throw new Error("Dokana: session_id continuation recovers its role; omit role");
+    if (!recoverSession) throw new Error("Dokana: session status is unavailable");
+    // Identity recovery is not an admission decision. In particular, a false
+    // can_resume is advisory and the engine remains authoritative for delegate.
+    const status = object(await recoverSession(session_id));
+    identity = roles.find((role) => role === status?.identity);
+    if (!identity) throw new Error("Dokana: session identity is not an allowed specialist role");
+  } else {
+    identity = roles.find((role) => role === input.role);
+    if (!identity) throw new Error(`Dokana: delegate role must be one of ${roles.join(", ")}`);
+  }
+  const prompt = text(input.prompt, "prompt").trim();
   const { resolveModel } = await import("./model-config.ts");
   const { spec } = await resolveModel(ctx, identity);
-  return { spec, prompt, ...(task_id === undefined ? {} : { task_id }) };
+  return { spec, prompt, ...(task_id === undefined ? {} : { task_id }),
+    ...(session_id === undefined ? {} : { session_id }) };
 }
 export const statusTool = {
   name: "task_status", label: "Task status",
   parameters: Type.Object({ task_id: Type.Optional(Type.String({ minLength: 1 })) }, { additionalProperties: false }),
+};
+export const sessionStatusTool = {
+  name: "session_status", label: "Session status",
+  parameters: Type.Object({ session_id: Type.Optional(Type.String({ minLength: 1 })) }, { additionalProperties: false }),
+};
+export const sendTool = {
+  name: "send", label: "Send live message",
+  parameters: Type.Object({
+    task_id: Type.String({ minLength: 1 }),
+    message: Type.String({ minLength: 1 }),
+    mode: Type.Union([Type.Literal("steer"), Type.Literal("follow_up")]),
+  }, { additionalProperties: false }),
 };
 export const cancelTool = {
   name: "cancel", label: "Cancel task",
@@ -67,6 +98,33 @@ export const result = <T>(details: T, terminate?: boolean) => ({
   content: [{ type: "text" as const, text: JSON.stringify(details) }], details, terminate,
 });
 
+type SendClient = { call(method: string, params?: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> };
+type SendSource = SendClient | (() => SendClient);
+type SendInput = { task_id: unknown; message: unknown; mode: unknown };
+export async function send(client: SendSource, input: SendInput, signal?: AbortSignal,
+  options: { anchors?: readonly string[]; ownTask?: string; beforeSend?: () => void } = {}) {
+  let submitted = false;
+  try {
+    const task_id = text(input?.task_id, "task_id"), message = text(input?.message, "message");
+    if (input?.mode !== "steer" && input?.mode !== "follow_up") {
+      throw new Error("Dokana: mode must be steer or follow_up");
+    }
+    if (options.ownTask !== undefined && task_id !== options.ownTask) {
+      throw new Error("Dokana: a specialist can uplink only its own current task_id");
+    }
+    signal?.throwIfAborted();
+    options.beforeSend?.();
+    const params = { task_id, message, mode: input.mode,
+      ...(options.anchors === undefined ? {} : { anchors: [...options.anchors] }) };
+    const rpc = typeof client === "function" ? client() : client;
+    submitted = true;
+    return result(await rpc.call("send", params, signal));
+  } catch (error) {
+    const failure = error instanceof DeliveryError ? error : interrupted(input?.task_id, submitted);
+    return { isError: true, content: [{ type: "text" as const, text: failure.message }], details: failure.details };
+  }
+}
+
 export const lastAssistant = (ctx: ExtensionContext) => {
   const entry = ctx.sessionManager.getBranch().findLast((entry) => entry.type === "message" && entry.message.role === "assistant");
   return entry?.type === "message" && entry.message.role === "assistant" ? { id: entry.id, message: entry.message } : undefined;
@@ -87,7 +145,7 @@ export function syncHistory(ctx: ExtensionContext) {
 }
 
 export function lockRole(pi: ExtensionAPI, tools: string[], role: Role | undefined,
-  frontendStart?: (ctx: ExtensionContext) => Promise<void>) {
+  frontendStart?: (ctx: ExtensionContext) => Promise<void>, workerTaskId?: string) {
   let prompt: string | undefined;
   const lock = () => pi.setActiveTools(prompt === undefined ? [] : tools);
   pi.on("session_start", async (_event, ctx) => {
@@ -95,7 +153,18 @@ export function lockRole(pi: ExtensionAPI, tools: string[], role: Role | undefin
     try {
       lock();
       if (!role) throw new Error("Dokana: invalid or missing DOKANA_IDENTITY");
-      const system = text(readFileSync(new URL(`../prompts/${role}.md`, import.meta.url), "utf8"), `${role} prompt`);
+      const base = text(readFileSync(new URL(`../prompts/${role}.md`, import.meta.url), "utf8"), `${role} prompt`);
+      const task = workerTaskId === undefined ? undefined : text(workerTaskId, "DOKANA_WORKER_ID");
+      const taskContext = task === undefined ? "" : role === "alfred" ? `
+
+## Trusted Dokana worker startup context
+
+Your current Alfred task_id is ${JSON.stringify(task)}. This identifies one turn, not a stable specialist session_id. Use send({task_id,message,mode}) only for an exact running child task you directly created, or use this current task_id for an uplink to your direct parent when appropriate. Task authorization is enforced by the engine; never infer sibling or cross-level access.` : `
+
+## Trusted Dokana worker startup context
+
+Your current task_id is ${JSON.stringify(task)}. To report live progress to your direct parent, call send({task_id:${JSON.stringify(task)},message,mode}) with this exact current task_id. The engine routes that uplink; it does not grant access to siblings or other tasks. Use mode "steer" for timely progress and "follow_up" for information ordered after current work. A queued receipt is not proof that the parent read or acted on the message.`;
+      const system = base + taskContext;
       await frontendStart?.(ctx);
       prompt = system;
       lock();
@@ -147,7 +216,7 @@ class RemoteError extends Error {
 }
 const TIMEOUT = 10_000;
 
-function connect({ socket: path, ...hello }: Peer, timeoutMs: number) {
+function connect({ socket: path, ...hello }: Peer, timeoutMs: number, disconnected: () => void) {
   const socket: Socket = createConnection(path);
   socket.unref();
   const lines = createInterface({ input: socket, crlfDelay: Infinity });
@@ -158,6 +227,7 @@ function connect({ socket: path, ...hello }: Peer, timeoutMs: number) {
   function close(error = new Error("Dokana: engine connection closed")) {
     if (failure) return;
     failure = error;
+    disconnected();
     lines.close();
     socket.destroy();
     for (const request of pending.values()) request.reject(error);
@@ -195,45 +265,60 @@ function connect({ socket: path, ...hello }: Peer, timeoutMs: number) {
       pending.delete(id);
     }
   }
-  return { send, close, ready: send("hello", hello) };
+  return { send, close, alive: () => !failure && !socket.destroyed, ready: send("hello", hello) };
 }
 
 export function engineClient(discover: () => Peer | Promise<Peer>, timeoutMs = TIMEOUT) {
   let closed = false;
   let connection: Promise<ReturnType<typeof connect>> | undefined;
 
+  // A lease names one physical socket, not a reconnecting logical client.
+  async function bind() {
+    if (closed) throw new Error("Dokana: client closed");
+    const opening = connection ??= Promise.resolve().then(discover).then(async peer => {
+      if (closed) throw new Error("Dokana: client closed");
+      const conn = connect(peer, timeoutMs, () => { if (connection === opening) connection = undefined; });
+      try { await conn.ready; return conn; } catch (error) { conn.close(); throw error; }
+    });
+    const conn = await opening.catch(error => {
+      if (connection === opening) connection = undefined;
+      throw error;
+    });
+    const current = () => !closed && connection === opening && conn.alive();
+    return { current, async call(method: string, params: Params = {}, signal?: AbortSignal) {
+      let written = false;
+      try {
+        signal?.throwIfAborted();
+        if (!current()) throw new Error("Dokana: stale engine connection");
+        const reply = await conn.send(method, params, () => { written = true; });
+        return isLive(method) ? successReceipt(params.task_id, reply) : reply;
+      } catch (error) {
+        if (!conn.alive() && connection === opening) connection = undefined;
+        if (isLive(method) && !(error instanceof DeliveryError)) {
+          throw error instanceof RemoteError && written ? remoteFailure(method, params.task_id, error.data, error.message) : interrupted(params.task_id, written);
+        }
+        throw error;
+      }
+    }};
+  }
   return {
+    bind,
     async call(method: string, params: Params = {}, signal?: AbortSignal): Promise<unknown> {
       // New methods are non-replaying by default. Legacy delegate/wait use
       // stable request selectors; status/poll are reads and ack is idempotent.
-      const once = !["delegate", "wait", "task_status", "poll", "ack", "cancel"].includes(method);
-      let possiblyWritten = false;
+      const once = !["delegate", "wait", "task_status", "session_status", "poll", "ack", "cancel"].includes(method);
+
       for (let attempt = 0; ; attempt++) {
         if (isLive(method) && (closed || signal?.aborted)) throw interrupted(params.task_id, false);
         signal?.throwIfAborted();
         if (closed) throw new Error(once ? "Dokana: message not sent: client closed" : "Dokana: client closed");
-        const opening = connection ??= Promise.resolve().then(discover).then((peer) => {
-          if (closed) throw new Error("Dokana: client closed");
-          const conn = connect(peer, timeoutMs);
-          return conn.ready.then(() => conn, (error) => { conn.close(); throw error; });
-        });
         try {
-          const conn = await opening;
-          signal?.throwIfAborted();
-          const reply = await conn.send(method, params, () => { possiblyWritten = true; });
-          return isLive(method) ? successReceipt(params.task_id, reply) : reply;
+          return await (await bind()).call(method, params, signal);
         } catch (error) {
           if (error instanceof DeliveryError) throw error;
-          if (error instanceof RemoteError) {
-            // A rejected hello must not poison the next call's connection.
-            void opening.catch(() => { if (connection === opening) connection = undefined; });
-            if (isLive(method)) throw possiblyWritten ? remoteFailure(method, params.task_id, error.data, error.message) : interrupted(params.task_id, false);
-            if (once && !possiblyWritten) throw new Error(`Dokana: message not sent: ${error.message}`);
-            throw new Error(`Dokana: ${error.message}`);
-          }
-          if (connection === opening) connection = undefined;
-          if (isLive(method)) throw interrupted(params.task_id, possiblyWritten);
-          if (once) throw new Error(`Dokana: ${possiblyWritten ? "delivery status unknown; do not retry" : "message not sent"}: ${error}`);
+          if (isLive(method)) throw interrupted(params.task_id, false); // hello failed before send
+          if (error instanceof RemoteError) throw new Error(`Dokana: ${error.message}`);
+          if (once) throw error;
           signal?.throwIfAborted();
           if (attempt) throw error;
           // Replay the same params (including request_id), not a new operation.

@@ -1,6 +1,8 @@
 # M2.0: stable sessions, delegation, and live model messages
 
-**Status:** M2.0 architecture alignment draft. The Rust session and live-wire paths described below are implemented through the cited engine baseline; the TypeScript frontend/worker integration is still being completed and is not verified here. This is not an implementation report and not a test report.
+**Reading this snapshot:** the status labels below describe the Rust baseline before the Pi integration landed. For current extension behavior and real Pi 1.8.0 loopback observations, see the [extensions guide](../extensions/README.md) and [M2 acceptance results](../tests/e2e/README.md#m2-acceptance-separate-from-runpy-all).
+
+**Status at the baseline:** M2.0 architecture alignment draft. The Rust session and live-wire paths described below are implemented through the cited engine baseline; the TypeScript frontend/worker integration is still being completed and is not verified here. This is not an implementation report and not a test report.
 
 **Relationship to M1:** [M1](m1-architecture.md) remains authoritative for delivery fencing, task generations, completion proof, recovery, and task events. M2.0 adds a stable session identity around that machinery and a bidirectional model-message path. Where this document is silent, M1 behavior is unchanged.
 
