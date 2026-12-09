@@ -287,6 +287,9 @@ fn authorized_call(
     if peer == "frontend" && method == "task_status" && !params["anchors"].is_array() {
         params["anchors"] = json!([]);
     }
+    if method == "send" {
+        return crate::live::authorize_send(db, peer, &params, live);
+    }
     if matches!(method, "steer" | "follow_up") {
         let id = params["task_id"]
             .as_str()

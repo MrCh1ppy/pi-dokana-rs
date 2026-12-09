@@ -186,6 +186,8 @@ The sender is authenticated by its connection. A `task_id` or message content ca
 - A send to a waiting or exited parent/child is not an auto-wake. It fails admission rather than starting a worker, issuing a wait/resume prompt, synthesizing a turn, or creating a task event.
 - Live delivery must not be mixed with terminal acknowledgement. A delivery receipt is not a task terminal event; a terminal event is not a delivery acknowledgement; neither may be used to satisfy the other's ACK state.
 
+**Directional status snapshot.** In both single-task and list replies, `task_status.accepting_messages` describes **downlink to the worker of the returned child task**: it is true only when that task is running with an open input endpoint for its current generation. It does not indicate uplink reception by the owning parent worker or foreground branch, reserve capacity, or guarantee a later send. The field and socket response shape are unchanged. See the [Rust live wire contract](m1-architecture.md#m2-live-wire-integration-rust).
+
 ### 4.3 Pi injection and model context
 
 **Design (normative).**

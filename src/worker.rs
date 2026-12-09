@@ -287,6 +287,7 @@ impl Supervisor {
                 self.dispatch(&value).await;
             }
         }
+        self.live.release_frontend_task(id);
         self.workers.lock().await.remove(id);
         outcome
     }
@@ -530,7 +531,7 @@ impl Supervisor {
         use tokio::time::Instant;
         let (input, output) = pipes;
         let mut activity = Activation::default();
-        let mut lifecycle: Option<watch::Receiver<()>> = None;
+        let mut lifecycle: Option<(u64, watch::Receiver<()>)> = None;
         let mut command = Some(WorkerCommand::Prompt(prompt));
         let mut inbox: Option<Inbox> = None;
         let mut io = Requests::default();
@@ -567,7 +568,7 @@ impl Supervisor {
                         if let Err(e) = check {
                             let _ = ack.send(Err(e));
                         } else if open {
-                            lifecycle = Some(disconnect);
+                            lifecycle = Some((connection, disconnect));
                             // ACK the hook first: Pi emits native agent_start only
                             // after it returns. Do not admit until stdout corroborates it.
                             inbox = None;
@@ -624,7 +625,7 @@ impl Supervisor {
             }
             let expiry = proof.next_deadline();
             tokio::select! {
-                _ = async { lifecycle.as_mut().unwrap().changed().await }, if lifecycle.is_some() => bail!("worker lifecycle connection lost"),
+                _ = async { lifecycle.as_mut().unwrap().1.changed().await }, if lifecycle.is_some() => bail!("worker lifecycle connection lost"),
                 _ = async { tokio::time::sleep_until(expiry.unwrap()).await }, if expiry.is_some() => {
                     if let Some(reason) = proof.expired(Instant::now()) { bail!(reason.message()); }
                 }
@@ -673,7 +674,10 @@ impl Supervisor {
                         Event::CompactionEnded => proof.observe(Notice::Compaction(false), facts, now),
                         Event::AgentStarted => {
                             activity.observed_start()?;
-                            if activity.admitting() { inbox=Some(self.live.open(run.id,run.generation,activity.epoch)); }
+                            if activity.admitting() {
+                                let (connection, lease) = lifecycle.as_ref().context("missing worker lifecycle connection")?;
+                                inbox = Some(self.live.open(run.id, run.generation, activity.epoch, *connection, lease.clone()));
+                            }
                             proof.observe(Notice::NativeStart, proof_facts(&activity,&io), now);
                         }
                         Event::Settled => {

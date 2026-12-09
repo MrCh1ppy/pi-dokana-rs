@@ -1268,7 +1268,8 @@ fn task_status_needs_only_metadata_and_bounds_unacknowledged_events() {
 fn status_snapshot_requires_running_and_current_receiving_generation() {
     let mut db = db();
     let live = crate::live::Registry::default();
-    let mut endpoint = live.open("t", 2, 1);
+    let (_lease, disconnect) = tokio::sync::watch::channel(());
+    let mut endpoint = live.open("t", 2, 1, 1, disconnect);
     add_task(&db, "t", "req", "running", 1, None);
     db.execute("UPDATE tasks SET anchor='a'", []).unwrap();
     let snapshot = |db: &mut Connection, expected| {

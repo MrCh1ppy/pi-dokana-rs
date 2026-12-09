@@ -14,7 +14,7 @@ use tokio::{net::unix::OwnedWriteHalf, sync::Mutex};
 
 use crate::{
     db_actor::Db,
-    live::Failure,
+    live::{Failure, Registry},
     worker::{worker_token, Supervisor},
 };
 
@@ -52,6 +52,13 @@ struct Request {
     params: Value,
 }
 
+struct ForegroundLease(Registry, u64);
+impl Drop for ForegroundLease {
+    fn drop(&mut self) {
+        self.0.frontend_disconnect(self.1);
+    }
+}
+
 pub(crate) async fn client(
     stream: UnixStream,
     db: &Db,
@@ -68,13 +75,14 @@ pub(crate) async fn client(
     let mut authorized = false;
     let mut kind: Option<String> = None;
     let mut identity: Option<(String, i64)> = None;
+    let mut _foreground = None;
     while let Some(line) = lines.next_line().await? {
         let req: Request = match serde_json::from_str(&line) {
             Ok(r) => r,
             Err(_) => continue,
         };
         let p = req.params;
-        if !authorized && matches!(req.method.as_str(), "steer" | "follow_up") {
+        if !authorized && matches!(req.method.as_str(), "send" | "steer" | "follow_up") {
             let failure =
                 Failure::not_sent(p["task_id"].as_str().unwrap_or_default(), "unauthorized");
             write_reply(&w, req.id, Err(failure.into())).await?;
@@ -114,6 +122,8 @@ pub(crate) async fn client(
                                 .and_then(|v| v.parse().ok())
                                 .unwrap_or_default(),
                         ));
+                    } else {
+                        _foreground = Some(ForegroundLease(workers.live.clone(), connection));
                     }
                     kind = p["kind"].as_str().map(str::to_owned);
                     authorized = true;
@@ -176,10 +186,30 @@ pub(crate) async fn client(
                 }
                 continue;
             }
-            if matches!(req.method.as_str(), "steer" | "follow_up") {
+            if matches!(
+                req.method.as_str(),
+                "frontend_live_poll" | "frontend_live_ack"
+            ) {
+                let result = if kind.as_deref() != Some("frontend") {
+                    Err(anyhow::anyhow!(
+                        "foreground live delivery requires frontend credentials"
+                    ))
+                } else if req.method == "frontend_live_poll" {
+                    serde_json::from_value(call["params"].take())
+                        .map_err(anyhow::Error::from)
+                        .and_then(|p| workers.live.frontend_poll(connection, p))
+                } else {
+                    serde_json::from_value(call["params"].take())
+                        .map_err(anyhow::Error::from)
+                        .and_then(|p| workers.live.frontend_ack(connection, p))
+                };
+                write_reply(&w, req.id, result.map_err(|e| e.to_string().into())).await?;
+                continue;
+            }
+            if matches!(req.method.as_str(), "send" | "steer" | "follow_up") {
                 // Do not block the connection reader behind a Pi receipt; a later
                 // request (including cancel) can finish first on the same socket.
-                match workers.live.submit(db, call).await {
+                match workers.live.submit(db, call, connection).await {
                     Ok(receipt) => {
                         let w = w.clone();
                         tokio::spawn(async move {
@@ -201,6 +231,11 @@ pub(crate) async fn client(
                         let created = value.as_object_mut().and_then(|obj| obj.remove("created"));
                         if created == Some(Value::Bool(true)) {
                             if let Some(task_id) = value["task_id"].as_str() {
+                                // A retry or a connection reopening the session never
+                                // acquires the original live reply address.
+                                if kind.as_deref() == Some("frontend") {
+                                    workers.live.bind_frontend_task(task_id, connection);
+                                }
                                 workers.spawn(task_id);
                             }
                         }
