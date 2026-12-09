@@ -49,7 +49,11 @@ TS 扩展在前台 Alfred 启动时和每次委派时读取该文件，按完整
 
 ## 接入 Pi 扩展
 
-完成上述配置后，从仓库根目录运行：
+修改插件后，从源码调试到重新打包、挂载、验证和卸载的完整步骤见[插件开发与接入 Pi 指南](packaging/development.md)。
+
+普通 Pi 可在 Linux x86-64（glibc）上安装本地包。运行 `bash packaging/pack-linux.sh` 生成 `target/pi-package/pi-dokana-rs-0.1.0.tgz`，再按 [项目级安装与卸载说明](packaging/README.md) 操作。manifest 只自动加载 `plugin.ts`；包内保留可单独启动的 `frontend.ts`（Alfred）。
+
+如需直接从源码启动 Alfred，完成上述配置后从仓库根目录运行：
 
 ```sh
 cargo build --offline --locked  # 要求依赖已缓存
@@ -58,7 +62,7 @@ DOKANA_ENGINE="$PWD/target/debug/dokana-engine" \
   pi --no-extensions --no-builtin-tools --no-mcp --no-approve -e "$PWD/extensions/frontend.ts"
 ```
 
-离线部署时，请在准备发布文件时安装扩展依赖，并随 `prompts/` 一起分发包含本地 `node_modules` 的 `extensions/`。上述 Pi 命令通过 `extensions/frontend.ts` 启动 Alfred 的前台交互会话。委派需要保存 Pi 会话，请勿使用 `--no-session`。扩展会按需运行 `dokana-engine serve --cwd PATH --session SESSION_ID`。这条命令会启动或找到对应作用域内独立运行的守护进程，输出一行 JSON 后退出：
+上述 Pi 命令通过 `extensions/frontend.ts` 启动 Alfred 的前台交互会话。委派需要保存 Pi 会话，请勿使用 `--no-session`。扩展会按需运行 `dokana-engine serve --cwd PATH --session SESSION_ID`。这条命令会启动或找到对应作用域内独立运行的守护进程，输出一行 JSON 后退出：
 
 ```json
 {"socket":"/run/user/1000/dokana-….sock","token":"…"}
@@ -78,7 +82,7 @@ Alfred 使用 `delegate({role, prompt, task_id?})` 委派给专员。委派回�
 
 引擎仍接受角色无关的 `spec`。若底层 RPC 提交 `identity: "alfred"` 的任务，工作进程仍保留原有的 `delegate` 和 `wait`，但这不是前台交互路径。在该工作模式下，Alfred 应单独调用 `wait`，可传入本轮委派返回的 `request_id`（推荐，这是稳定的重放键）或 `task_id`，而不是续接时传入的旧 ID；也可以两者都不传，以获取或等待最早尚未确认的子任务。结果未就绪时，`wait` 立即返回 `{waiting:true,terminate:true}`，让 Pi 结束当前运行，不阻塞守护进程的 RPC 连接。使用相同的 `request_id` 重试 `wait` 会返回同一个已持久化的终态事件，即使先前的同步响应丢失也是如此。
 
-守护进程通过 `DOKANA_IDENTITY` 将 `spec.identity` 传给工作进程，并通过 `DOKANA_SOCKET`、`DOKANA_TOKEN`、`DOKANA_WORKER_ID` 和 `DOKANA_GENERATION` 提供连接信息与权限凭据。工作进程禁用扩展自动加载和内置工具，显式加载 `extensions/worker-bridge.ts`；部署到其他位置时，请设置 `DOKANA_WORKER_EXTENSION`。
+守护进程通过 `DOKANA_IDENTITY` 将 `spec.identity` 传给工作进程，并通过 `DOKANA_SOCKET`、`DOKANA_TOKEN`、`DOKANA_WORKER_ID` 和 `DOKANA_GENERATION` 提供连接信息与权限凭据。工作进程禁用扩展自动加载和内置工具，显式加载 `extensions/worker-bridge.ts`。前台默认传入其旁边的 bridge；直接启动引擎时按可执行文件位置查找。需要自定义时可设置 `DOKANA_WORKER_EXTENSION`。
 
 在 `agent_settled` 时，监督器以 Pi 1.8 的 `message_end.message` 为准判定结果：只有 `stopReason: "stop"` 且 `content` 中有非空文本块才算成功。监督器会拼接文本块，排除思考块和工具调用块。模型提供商报错、运行中止、输出为空，或停止原因不表示最终完成，都会使任务进入 `needs_review`。诊断信息包括任务 ID、代次、工作进程 PID 和退出信息、提供商与模型、停止原因、内容块类型，以及经过清理的错误和 stderr 信息。API 密钥、令牌和授权信息的值会被遮蔽；提示词、思考内容和原始非文本消息块不会被复制到任务诊断信息中。尚未取得结果的 `wait` 在本轮运行结束时只会让任务进入等待状态，不会被当作任务的最终结果。
 

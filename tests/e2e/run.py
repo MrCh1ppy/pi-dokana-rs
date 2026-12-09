@@ -34,7 +34,10 @@ ROLE_TOOLS = {"alfred": {"delegate", "wait"},
               **dict.fromkeys(READ_ONLY, READ_TOOLS), **dict.fromkeys(WRITABLE, READ_TOOLS | {"bash", "edit", "write"})}
 TIMEOUT = 20
 FRONTEND = REPO / "extensions/frontend.ts"
+PLUGIN = REPO / "extensions/plugin.ts"
 BRIDGE = REPO / "extensions/worker-bridge.ts"
+PLUGIN_TOOLS = {"read", "bash", "edit", "write", "ls", "e2e_echo", "delegate", "task_status", "cancel"}
+PLUGIN_PROMPT = "E2E ordinary Pi system prompt"
 PROC_RACE = (FileNotFoundError, ProcessLookupError, PermissionError)
 
 
@@ -200,14 +203,16 @@ def model_server(reply):
 
 
 class Pi:
-    def __init__(self, binary, cwd, env, errors, extensions):
+    def __init__(self, binary, cwd, env, errors, extensions, *, plugin=False):
         self.errors = errors
         self.events, self.stderr = [], []
         self.seq = 0
         self.proc = subprocess.Popen([
             binary, "--mode", "rpc", "--offline", "--no-extensions", "--no-skills",
             "--no-context-files", "--no-prompt-templates", "--no-themes", "--no-mcp",
-            "--no-approve", "--no-builtin-tools", "--model", f"{PROVIDER}/{MODEL}", "--thinking", "off",
+            "--no-approve", "--model", f"{PROVIDER}/{MODEL}",
+            *(["--tools", "+ls", "--system-prompt", PLUGIN_PROMPT, "--thinking", "high"]
+              if plugin else ["--no-builtin-tools", "--thinking", "off"]),
             *[arg for ext in extensions for arg in ("-e", ext)],
         ], cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         for stream, consume in [(self.proc.stdout, self.on_line), (self.proc.stderr, self.stderr.append)]:
@@ -304,10 +309,16 @@ class Pi:
 
 
 @contextmanager
-def launch(binary, reply, extensions, engine=None):
+def launch(binary, reply, extensions, engine=None, *, plugin=False):
     def checked_reply(request, port):
         pid = model_pid(port)
-        if engine:
+        if plugin and pid == child.proc.pid:
+            assert request["model"] == MODEL and request.get("reasoning_effort") == "high", request
+            assert any(m["role"] in ("system", "developer") and PLUGIN_PROMPT in text(m)
+                       for m in request["messages"]), request
+            actual = {t["function"]["name"] for t in request["tools"]}
+            assert actual == PLUGIN_TOOLS, actual
+        elif engine:
             frontend = pid == child.proc.pid
             role = "alfred" if frontend else process_env(pid).get("DOKANA_IDENTITY")
             check_role(request, role, frontend=frontend)
@@ -325,28 +336,30 @@ def launch(binary, reply, extensions, engine=None):
                "TMPDIR": str(root / "tmp"), "XDG_RUNTIME_DIR": str(root / "r"), "XDG_STATE_HOME": str(root / "s"),
                "PI_CODING_AGENT_DIR": str(root / "agent"), "PI_CODING_AGENT_SESSION_DIR": str(root / "sessions"),
                "PI_OFFLINE": "1", "JITI_FS_CACHE": "0", "NO_PROXY": "127.0.0.1,localhost"}
-        models = [(MODEL, False)]
+        models = [(MODEL, plugin)]
         if engine:
             env["DOKANA_ENGINE"] = str(engine)
             env["DOKANA_PI"] = binary
             config = root / "home/.pi/agent/pi-dokana.toml"
             config.parent.mkdir(mode=0o700, parents=True)
             config.write_text("\n".join(f'[agents.{role}]\nmodel = "{PROVIDER}/{role_model(role)}"\n'
-                                        f'thinking = "{thinking}"\n' for role, thinking in THINKING.items()))
+                                        f'thinking = "{thinking}"\n' for role, thinking in THINKING.items()
+                                        if not (plugin and role == "alfred")))
             models.extend((role_model(role), True) for role in THINKING)
         (root / "agent/models.json").write_text(json.dumps({"providers": {PROVIDER: {
             "baseUrl": url, "api": "openai-completions", "apiKey": "local-placeholder",
             "models": [{"id": model, "name": model, "reasoning": reasoning, "contextWindow": 64000, "maxTokens": 1024}
                        for model, reasoning in models],
         }}}))
-        child = Pi(binary, root / "cwd", env, errors, extensions)
+        child = Pi(binary, root / "cwd", env, errors, extensions, plugin=plugin)
         child.cwd, child.env = root / "cwd", env
         try:
             state = child.rpc("get_state")
             assert state["model"]["baseUrl"] == url, state
             if engine:
                 assert (state["model"]["provider"], state["model"]["id"], state["thinkingLevel"]) == (
-                    PROVIDER, role_model("alfred"), THINKING["alfred"]), (state, child.diagnostics())
+                    (PROVIDER, MODEL, "high") if plugin else (PROVIDER, role_model("alfred"), THINKING["alfred"])
+                ), (state, child.diagnostics())
             assert Path(state["sessionFile"]).is_relative_to(root), state
             child.session_id = state["sessionId"]
             yield child
@@ -1383,9 +1396,85 @@ def recovery(binary, engine):
     print("PASS daemon SIGKILL: original scope recovered as needs_review without replay or a surviving worker")
 
 
+def plugin(binary, engine):
+    returning = Gate("e2e-job-plugin-return")
+    cancelled = Gate("e2e-job-plugin-cancel")
+
+    def reply(request, pid):
+        messages, users, tools = split_messages(request)
+        for gate in (returning, cancelled):
+            if users[0] == gate.job:
+                return gate.reply(request, pid)
+        last = users[-1]
+        if last == "e2e-plugin-ls" and messages[-1]["role"] != "tool":
+            return tool("e2e_plugin_ls", "ls", path=".", limit=10)
+        if last.startswith("e2e-plugin-tool ") and messages[-1]["role"] != "tool":
+            _, name, task_id = last.split()
+            return tool(f"e2e_plugin_{name}", name, task_id=task_id)
+        if last.startswith("Task ") and "cancelled by caller" in last:
+            return "e2e foreground saw cancellation"
+        return frontend_reply(messages, users, tools)
+
+    with launch(binary, reply, [PLUGIN, HERE / "probe.ts"], engine, plugin=True) as pi:
+        def invoke(name, **params):
+            prompt = "e2e-plugin-ls" if name == "ls" else f"e2e-plugin-tool {name} {params['task_id']}"
+            start = pi.prompt(prompt)
+            receipt = pi.wait(name, lambda e: e.get("type") == "tool_execution_end" and e.get("toolName") == name,
+                              start)
+            pi.settled(start)
+            return receipt
+
+        try:
+            (pi.cwd / "native-ls-fixture").mkdir()
+            receipt = invoke("ls")
+            assert not receipt["isError"] and text(receipt["result"]).strip() == "native-ls-fixture/", receipt
+            assert not list(Path(pi.env["XDG_STATE_HOME"]).glob("dokana/*")), "engine started for native ls"
+
+            session_file = pi.rpc("get_state")["sessionFile"]
+            task = pi.submit(returning.job)
+            returning.started(pi)
+            status = invoke("task_status", task_id=task)
+            assert not status["isError"] and status["result"]["details"] == {
+                "task_id": task, "status": "running"}, status
+
+            with observe(pi) as (rpc, _):
+                assert pi.rpc("new_session")["cancelled"] is False
+                assert pi.rpc("get_state")["sessionId"] != pi.session_id
+                returning.release.set()
+                completed(pi, rpc, task, returning.marker)
+                denied = invoke("task_status", task_id=task)
+                assert denied["isError"] and "task is not on this branch" in text(denied["result"]), denied
+                assert rpc("poll")["event"]["task_id"] == task
+                assert all(returning.marker not in text(m) for m in pi.rpc("get_messages")["messages"])
+
+                start = len(pi.events)
+                assert pi.rpc("switch_session", sessionPath=session_file)["cancelled"] is False
+                assert pi.rpc("get_state")["sessionId"] == pi.session_id
+                pi.delivery(returning.marker, task, start)
+                pi.assistant("e2e foreground consumed result", start)
+                pi.settled(start)
+                until("ordinary Pi acknowledged result after return", lambda: rpc("poll").get("empty") or None,
+                      pi.diagnostics)
+                assert sum(returning.marker in text(m) for m in pi.rpc("get_messages")["messages"]) == 1
+
+                start = len(pi.events)
+                other = pi.submit(cancelled.job)
+                with watch_process(cancelled.started(pi)) as worker:
+                    receipt = invoke("cancel", task_id=other)
+                    assert not receipt["isError"] and receipt["result"]["details"]["cancelled"], receipt
+                    assert exited(worker, TIMEOUT), pi.diagnostics()
+                pi.delivery("cancelled by caller", other, start)
+                until("ordinary Pi acknowledged cancellation", lambda: rpc("poll").get("empty") or None,
+                      pi.diagnostics)
+        finally:
+            returning.release.set()
+            cancelled.release.set()
+    print("PASS ordinary Pi kept its model, thinking, prompt and tools; delegated, switched back, received and cancelled")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    scenarios = {"roles": roles, "concurrent": concurrent, "hot-wait": hot_wait, "two-child-wait": two_child_wait, "branch": branch,
+    scenarios = {"plugin": plugin, "roles": roles, "concurrent": concurrent, "hot-wait": hot_wait, "two-child-wait": two_child_wait, "branch": branch,
                  "history": history,
                  "workspace-tools": workspace_tools, "result-frames": result_frames,
                  "cancel": cancel, "recovery": recovery}
@@ -1411,7 +1500,7 @@ def main():
         smoke(binary)
     if args.scenario != "smoke":
         engine = args.engine.resolve()
-        for path in (engine, FRONTEND, BRIDGE):
+        for path in (engine, FRONTEND, PLUGIN, BRIDGE):
             if not path.is_file():
                 parser.error(f"integration prerequisite missing: {path}")
         if not os.access(engine, os.X_OK):

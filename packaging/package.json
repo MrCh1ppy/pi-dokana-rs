@@ -1,0 +1,21 @@
+{
+  "name": "pi-dokana-rs",
+  "version": "0.1.0",
+  "description": "Local Dokana specialist delegation for Pi on x86-64 Linux (GNU)",
+  "private": true,
+  "os": ["linux"],
+  "cpu": ["x64"],
+  "libc": ["glibc"],
+  "keywords": ["pi-package"],
+  "files": ["bin/dokana-engine", "extensions/*.ts", "prompts/*.md"],
+  "dependencies": {
+    "smol-toml": "1.9.1"
+  },
+  "bundleDependencies": ["smol-toml"],
+  "pi": {
+    "extensions": ["./extensions/plugin.ts"],
+    "prompts": [],
+    "skills": [],
+    "themes": []
+  }
+}

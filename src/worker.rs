@@ -24,6 +24,38 @@ use crate::{
     pi::{pi_result, safe_error, verify_startup, worker_state, Event, Messages},
 };
 
+fn default_worker_bridge(engine: &Path) -> Result<PathBuf> {
+    let dir = engine.parent().context("engine has no parent directory")?;
+    // Installed layout: bin/dokana-engine. Source builds: target/{debug,release}/dokana-engine.
+    [dir.parent(), dir.parent().and_then(Path::parent)]
+        .into_iter()
+        .flatten()
+        .map(|root| root.join("extensions/worker-bridge.ts"))
+        .find(|bridge| bridge.is_file())
+        .with_context(|| {
+            format!(
+                "cannot find extensions/worker-bridge.ts relative to {}; set DOKANA_WORKER_EXTENSION",
+                engine.display()
+            )
+        })
+}
+
+#[cfg(test)]
+#[test]
+fn worker_bridge_resolves_from_package_and_source_build() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let bridge_dir = root.path().join("extensions");
+    let bridge = bridge_dir.join("worker-bridge.ts");
+    let installed = root.path().join("bin/dokana-engine");
+    let source = root.path().join("target/debug/dokana-engine");
+    assert!(default_worker_bridge(&installed).is_err());
+    std::fs::create_dir(bridge_dir)?;
+    std::fs::write(&bridge, "")?;
+    assert_eq!(default_worker_bridge(&installed)?, bridge);
+    assert_eq!(default_worker_bridge(&source)?, bridge);
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct TaskStart {
     prompt: String,
@@ -367,11 +399,10 @@ impl Supervisor {
         spec: &TaskSpec,
         path: &Path,
     ) -> Result<Command> {
-        let bridge = env::var_os("DOKANA_WORKER_EXTENSION")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("extensions/worker-bridge.ts")
-            });
+        let bridge = match env::var_os("DOKANA_WORKER_EXTENSION") {
+            Some(path) => PathBuf::from(path),
+            None => default_worker_bridge(&env::current_exe()?)?,
+        };
         let mut cmd = Command::new(env::var_os("DOKANA_PI").unwrap_or_else(|| "pi".into()));
         ensure!(path.to_str().is_some(), "Pi requires a UTF-8 session path");
         cmd.current_dir(&self.cwd)
