@@ -52,6 +52,14 @@ struct TaskSpec {
     thinking: String,
 }
 
+fn selector<'a>(p: &'a Value, name: &str) -> Result<Option<&'a str>> {
+    match &p[name] {
+        Value::Null => Ok(None),
+        Value::String(id) if !id.trim().is_empty() => Ok(Some(id)),
+        _ => Err(anyhow!("{name} must be a nonempty string")),
+    }
+}
+
 fn delegate(
     tx: &Transaction<'_>,
     p: &Value,
@@ -71,10 +79,18 @@ fn delegate(
             .all(|s| !s.trim().is_empty()),
         "spec requires nonempty identity, model and thinking"
     );
-    let source = match &p["task_id"] {
-        Value::Null => None,
-        Value::String(id) if !id.is_empty() => Some(id.as_str()),
-        _ => return Err(anyhow!("task_id must be a nonempty string")),
+    let source = selector(p, "task_id")?;
+    let session = selector(p, "session_id")?;
+    ensure!(
+        session.is_none() || source.is_none(),
+        "choose only one session_id or task_id"
+    );
+    let mode = if session.is_some() {
+        "session"
+    } else if source.is_some() {
+        "task"
+    } else {
+        "first"
     };
     let owner_worker = p["worker_id"].as_str();
     // The database belongs to one daemon scope. A mapped task with NULL owner is a root.
@@ -100,19 +116,28 @@ fn delegate(
         (None, Some(anchor), Some(anchors))
     };
     let existing = tx.query_row(
-        "SELECT id,session_key,owner_worker_id,spec,resumed_from,anchor FROM tasks WHERE request_id=?",
+        "SELECT id,session_key,owner_worker_id,spec,resumed_from,anchor,delegate_selector,prompt FROM tasks WHERE request_id=?",
         [req],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?)),
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?, r.get::<_, Option<String>>(6)?, r.get::<_, String>(7)?)),
     )
         .optional()?;
-    if let Some((id, key, owner, saved_spec, predecessor, saved_anchor)) = existing {
+    if let Some((id, key, owner, saved_spec, predecessor, saved_anchor, saved_mode, saved_prompt)) =
+        existing
+    {
         ensure!(key.is_some(), "request_id has no session mapping");
         ensure!(
             owner.as_deref() == owner_worker,
             "request_id belongs to another owner"
         );
         ensure!(
-            predecessor.as_deref() == source
+            saved_mode
+                .as_deref()
+                .map_or(session.is_none(), |m| m == mode && saved_prompt == prompt)
+                && (if session.is_some() {
+                    key.as_deref() == session
+                } else {
+                    predecessor.as_deref() == source
+                })
                 && saved_anchor.as_deref() == anchor
                 && saved_spec
                     .as_deref()
@@ -122,8 +147,19 @@ fn delegate(
                     == Some(&spec),
             "request_id is already bound to another delegation"
         );
-        return Ok(json!({"task_id":id,"created":false}));
+        return Ok(json!({"task_id":id,"session_id":key,"request_id":req,"created":false}));
     }
+    // Resolve only after receipt lookup. Filter the global head, never an older branch.
+    let head: Option<String> = if let Some(key) = session {
+        Some(tx.query_row(
+            "SELECT id FROM (SELECT * FROM tasks WHERE session_key=?1 ORDER BY rowid DESC LIMIT 1)
+             WHERE owner_session_key IS ?2 AND (?2 IS NOT NULL OR (owner_worker_id IS NULL AND anchor IN (SELECT value FROM json_each(?3))))",
+            params![key, owner_session, serde_json::to_string(&anchors)?], |r| r.get(0),
+        ).optional()?.ok_or_else(|| anyhow!("session not visible"))?)
+    } else {
+        None
+    };
+    let source = source.or(head.as_deref());
     let id = hex::encode(Sha256::digest(req.as_bytes()));
     let (key, fingerprint) = if let Some(source) = source {
         let row = tx
@@ -171,22 +207,23 @@ fn delegate(
                 "source task is not visible on this branch"
             );
         }
+        ensure!(!session_busy(tx, &key)?, "session has an active task");
         let fingerprint = check_session(&key)?;
         (key, Some(fingerprint))
     } else {
         (id.clone(), None)
     };
     tx.execute(
-        "INSERT INTO tasks(id,request_id,prompt,status,anchor,owner_worker_id,session_key,owner_session_key,spec,resumed_from,session_file) VALUES(?,?,?,'queued',?,?,?,?,?,?,?)",
-        params![id, req, prompt, anchor, owner_worker, key, owner_session, serde_json::to_string(&spec)?, source, fingerprint],
+        "INSERT INTO tasks(id,request_id,prompt,status,anchor,owner_worker_id,session_key,owner_session_key,spec,resumed_from,session_file,delegate_selector) VALUES(?,?,?,'queued',?,?,?,?,?,?,?,?)",
+        params![id, req, prompt, anchor, owner_worker, key, owner_session, serde_json::to_string(&spec)?, source, fingerprint, mode],
     )?;
-    Ok(json!({"task_id":id,"created":true}))
+    Ok(json!({"task_id":id,"session_id":key,"request_id":req,"created":true}))
 }
 
 fn authorize(db: &Connection, peer: &str, method: &str, p: &Value) -> Result<bool> {
     if peer == "frontend" {
         return Ok(match method {
-            "delegate" | "task_status" | "poll" => true,
+            "delegate" | "task_status" | "session_status" | "poll" => true,
             "cancel" => return root_task(db, p["task_id"].as_str().unwrap_or_default()),
             "ack" => return root_event(db, p["event_id"].as_i64().unwrap_or(-1)),
             _ => false,
@@ -205,7 +242,7 @@ fn authorize(db: &Connection, peer: &str, method: &str, p: &Value) -> Result<boo
         return Ok(false);
     }
     let valid = match method {
-        "delegate" => true,
+        "delegate" | "session_status" => true,
         "wait" => {
             if let Some(req) = p["request_id"].as_str() {
                 db.query_row(
@@ -327,6 +364,16 @@ fn authorized_call(
         tx.commit()?;
         return Ok(result);
     }
+    if method == "session_status" {
+        let tx = db.transaction()?;
+        ensure!(
+            authorize(&tx, peer, method, &params)?,
+            "session_status not authorized for this connection or generation"
+        );
+        let result = session_status(&tx, &params, check_session)?;
+        tx.commit()?;
+        return Ok(result);
+    }
     if !authorize(db, peer, method, &params)? {
         return Err(anyhow!(
             "method not authorized for this connection or generation"
@@ -411,6 +458,71 @@ fn task_runtime(db: &Connection, p: &Value) -> Result<Value> {
         return Err(anyhow!("task not found"));
     };
     Ok(json!({"status":status,"wait_request_id":wait_request_id,"generation":generation}))
+}
+
+fn session_busy(db: &Connection, key: &str) -> rusqlite::Result<bool> {
+    db.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE session_key=? AND status IN ('queued','running','waiting'))", [key], |r| r.get(0))
+}
+
+fn session_status(
+    db: &Connection,
+    p: &Value,
+    check_session: &dyn Fn(&str) -> Result<String>,
+) -> Result<Value> {
+    ensure!(
+        p.get("task_id").is_none(),
+        "session_status takes session_id, not task_id"
+    );
+    let requested = selector(p, "session_id")?;
+    let (filter, arg) = if let Some(worker) = p["worker_id"].as_str() {
+        (
+            "owner_session_key=(SELECT session_key FROM tasks WHERE id=?1)",
+            worker.to_owned(),
+        )
+    } else {
+        let anchors = match &p["anchors"] {
+            Value::Null => "[]".to_owned(),
+            Value::Array(a) if a.iter().all(Value::is_string) => serde_json::to_string(a)?,
+            _ => return Err(anyhow!("anchors must be an array of strings")),
+        };
+        ("owner_session_key IS NULL AND owner_worker_id IS NULL AND anchor IN (SELECT value FROM json_each(?1))", anchors)
+    };
+    // Choose the newest *visible* record, not the global head's fields. A hidden
+    // successor affects resumability only, including when it is currently active.
+    let mut stmt = db.prepare(&format!(
+        "SELECT t.session_key,t.id,t.spec,t.status,
+        NOT EXISTS(SELECT 1 FROM tasks h WHERE h.session_key=t.session_key AND h.rowid>t.rowid)
+        FROM tasks t JOIN (SELECT MAX(rowid) AS visible FROM tasks WHERE {filter}
+        AND session_key IS NOT NULL AND (?2 IS NULL OR session_key=?2) GROUP BY session_key) v
+        ON t.rowid=v.visible ORDER BY t.rowid"
+    ))?;
+    let mut rows = stmt.query(params![arg, requested])?;
+    let mut sessions = Vec::new();
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        let id: String = row.get(1)?;
+        let identity = row
+            .get::<_, Option<String>>(2)?
+            .and_then(|s| serde_json::from_str::<TaskSpec>(&s).ok())
+            .map(|s| s.identity)
+            .filter(|s| !s.trim().is_empty());
+        let Some(identity) = identity else {
+            continue;
+        };
+        let status: String = row.get(3)?;
+        let head: bool = row.get(4)?;
+        let active = matches!(status.as_str(), "queued" | "running" | "waiting");
+        let can_resume = head
+            && status == "completed"
+            && !session_busy(db, &key)?
+            && check_session(&key).is_ok();
+        sessions.push(json!({"session_id":key,"identity":identity,"last_task_id":id,"active_task_id":active.then_some(&id),"status":status,"can_resume":can_resume}));
+    }
+    if requested.is_some() {
+        sessions.pop().ok_or_else(|| anyhow!("session not visible"))
+    } else {
+        Ok(json!({"sessions":sessions}))
+    }
 }
 
 struct StatusRow {

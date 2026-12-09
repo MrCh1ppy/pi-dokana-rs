@@ -157,6 +157,13 @@ fn delegate_is_idempotent_and_rejects_cross_worker_request_replay() {
     let first = rpc(&mut db, peer, "delegate", params.clone()).unwrap();
     let mut replay = params.clone();
     replay["prompt"] = json!("different");
+    assert!(rpc(&mut db, peer, "delegate", replay.clone()).is_err());
+    // A migrated pre-M2 receipt preserves its original prompt-insensitive replay.
+    db.execute(
+        "UPDATE tasks SET delegate_selector=NULL WHERE request_id='stable'",
+        [],
+    )
+    .unwrap();
     let again = rpc(&mut db, peer, "delegate", replay).unwrap();
     assert_eq!(first["task_id"], again["task_id"]);
     assert_eq!(first["created"], true);
@@ -309,7 +316,7 @@ fn frontend_continuation_is_head_and_branch_bound_and_replays_after_head_moves()
     // Replay only returns the already allocated turn, even if the current head or file changed.
     assert_eq!(
         rpc(&mut db, None, "delegate", next.clone()).unwrap(),
-        json!({"task_id":second_id,"created":false})
+        json!({"task_id":second_id,"session_id":id,"request_id":"next","created":false})
     );
     next["task_id"] = json!(task_id(&third));
     assert!(delegate_checked(&mut db, None, next).is_err());
@@ -318,6 +325,135 @@ fn frontend_continuation_is_head_and_branch_bound_and_replays_after_head_moves()
             .unwrap(),
         3
     );
+}
+
+#[test]
+fn session_addressing_never_falls_back_or_appends_over_an_active_turn() {
+    let mut db = db();
+    let first = delegate_checked(&mut db, None, frontend("first", "opaque", &[])).unwrap();
+    let key = task_id(&first);
+    start(&mut db, key);
+    settle_after_exit(&mut db, key, 1);
+    let mut p = frontend("next", "opaque", &["first", "next"]);
+    p["session_id"] = json!(key);
+    let next = delegate_checked(&mut db, None, p.clone()).unwrap();
+    p["request_id"] = json!("third");
+    let head = task_id(&next);
+    for state in ["queued", "running", "waiting", "cancelled", "needs_review"] {
+        db.execute("UPDATE tasks SET status=? WHERE id=?", [state, head])
+            .unwrap();
+        assert!(delegate_checked(&mut db, None, p.clone())
+            .unwrap_err()
+            .to_string()
+            .contains(state));
+    }
+    db.execute("UPDATE tasks SET status='completed' WHERE id=?", [head])
+        .unwrap();
+    for state in ["queued", "running", "waiting"] {
+        db.execute("UPDATE tasks SET status=? WHERE id=?", [state, key])
+            .unwrap();
+        assert!(delegate_checked(&mut db, None, p.clone())
+            .unwrap_err()
+            .to_string()
+            .contains("active task"));
+    }
+    db.execute("UPDATE tasks SET spec=NULL WHERE id=?", [head])
+        .unwrap();
+    assert!(rpc(
+        &mut db,
+        None,
+        "session_status",
+        json!({"session_id":key,"anchors":["first","next"]})
+    )
+    .is_err());
+}
+
+#[test]
+fn session_addressing_serializes_competitors_and_replays_without_preflight() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scope.db");
+    let mut db = Connection::open(&path).unwrap();
+    init_schema(&mut db).unwrap();
+    let first = delegate_checked(&mut db, None, frontend("one", "opaque", &[])).unwrap();
+    let key = task_id(&first);
+    assert_eq!(first["session_id"], key);
+    start(&mut db, key);
+    settle_after_exit(&mut db, key, 1);
+    let visible = json!({"anchors":["one"],"session_id":key});
+    let healthy = db_call_with_session_check(
+        &mut db,
+        "authorized_call",
+        &envelope(None, "session_status", visible.clone()),
+        &|_| Ok("verified".into()),
+    )
+    .unwrap();
+    assert_eq!(
+        healthy,
+        json!({"session_id":key,"identity":"opaque","last_task_id":key,"active_task_id":null,"status":"completed","can_resume":true})
+    );
+    assert_eq!(
+        rpc(&mut db, None, "session_status", visible.clone()).unwrap()["can_resume"],
+        false
+    );
+    assert_eq!(
+        rpc(&mut db, None, "session_status", json!({})).unwrap(),
+        json!({"sessions":[]})
+    );
+    let request = |req| {
+        let mut p = frontend(req, "opaque", &["one"]);
+        p["session_id"] = json!(key);
+        p
+    };
+    assert!(rpc(&mut db, None, "delegate", request("no-history")).is_err());
+    let mut wrong = request("wrong");
+    wrong["spec"]["identity"] = json!("another");
+    assert!(delegate_checked(&mut db, None, wrong).is_err());
+    assert!(delegate_checked(&mut db, None, continuation(request("conflict"), key)).is_err());
+    let barrier = std::sync::Barrier::new(2);
+    let (req, second) = std::thread::scope(|scope| {
+        let race = |req| {
+            let mut conn = Connection::open(&path).unwrap();
+            barrier.wait();
+            (req, delegate_checked(&mut conn, None, request(req)))
+        };
+        let a = scope.spawn(move || race("a"));
+        let b = race("b");
+        let a = a.join().unwrap();
+        match (a, b) {
+            ((req, Ok(v)), (_, Err(e))) | ((_, Err(e)), (req, Ok(v))) => {
+                // The loser cannot observe the winner's branch or status.
+                assert_eq!(e.to_string(), "session not visible");
+                (req, v)
+            }
+            other => panic!("expected exactly one winner: {other:?}"),
+        }
+    });
+    assert_eq!(second["session_id"], key);
+    let hidden = rpc(&mut db, None, "session_status", visible).unwrap();
+    assert_eq!(
+        hidden,
+        json!({"session_id":key,"identity":"opaque","last_task_id":key,"active_task_id":null,"status":"completed","can_resume":false})
+    );
+    let current = rpc(&mut db, None, "session_status", json!({"anchors":[req]})).unwrap();
+    assert_eq!(current["sessions"][0]["active_task_id"], second["task_id"]);
+    assert_eq!(current["sessions"][0]["status"], "queued");
+    let mut p = request("third");
+    p["anchors"] = json!([req]);
+    assert!(delegate_checked(&mut db, None, p.clone())
+        .unwrap_err()
+        .to_string()
+        .contains("queued"));
+    start(&mut db, task_id(&second));
+    settle_after_exit(&mut db, task_id(&second), 1);
+    delegate_checked(&mut db, None, p).unwrap();
+    let replay = rpc(&mut db, None, "delegate", request(req)).unwrap();
+    assert_eq!(
+        replay,
+        json!({"session_id":key,"request_id":req,"task_id":second["task_id"],"created":false})
+    );
+    let mut switched = request(req);
+    switched.as_object_mut().unwrap().remove("session_id");
+    assert!(rpc(&mut db, None, "delegate", continuation(switched, key)).is_err());
 }
 
 #[test]
@@ -360,6 +496,17 @@ fn two_level_continuations_follow_parent_sessions_but_operations_use_the_current
     // Sharing the parent's history permits an explicit continuation, not a
     // retry of a request owned by the previous parent process's task.
     assert!(delegate_checked(&mut db, a2_peer, delegation("b1", "b")).is_err());
+    assert!(rpc(&mut db, a1_peer, "session_status", json!({})).is_err());
+    let visible = rpc(
+        &mut db,
+        a2_peer,
+        "session_status",
+        json!({"worker_id":b1,"generation":1}),
+    )
+    .unwrap();
+    assert_eq!(visible["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(visible["sessions"][0]["session_id"], b1);
+    assert!(rpc(&mut db, a2_peer, "session_status", json!({"session_id":c1})).is_err());
     let b2_request = continuation(delegation("b2", "b"), b1);
     let other = delegate_checked(&mut db, None, frontend("other", "a", &[])).unwrap();
     let other_id = task_id(&other);

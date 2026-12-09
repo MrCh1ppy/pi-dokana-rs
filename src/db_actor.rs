@@ -78,6 +78,8 @@ pub(crate) fn init_schema(db: &mut Connection) -> rusqlite::Result<()> {
         ("spec", "TEXT"),
         ("resumed_from", "TEXT"),
         ("session_file", "TEXT"),
+        // NULL marks pre-M2 receipts, whose replay did not bind prompt.
+        ("delegate_selector", "TEXT"),
     ] {
         if !task_columns.iter().any(|c| c == column) {
             tx.execute(
