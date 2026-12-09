@@ -434,6 +434,19 @@ def exercise(root, listener, token, path):
     extra = [pressure, missing_start]
     partials = {}
     compound = {}
+    pi, early = start("stage-error-before-settlement")
+    extra.append(early)
+    snapshot(early, "stage-error-before-settlement", True)
+    send(711, "steer", early, "stage-error-before-settlement")
+    cmd = pi.recv()
+    turn(pi, "A")
+    turn(pi, "never expose failed B", "error")
+    # Same stdout stream: the correlated reply cannot be consumed before B.
+    answer(pi, cmd, "handled")
+    receipt(711, cmd, early, "handled")
+    pi.send(exit=True)  # no agent_settled, fence or final probe
+    partials[early] = (["A"], "Pi worker supervisor failed")
+    compound[early] = ("stdout closed", "lifecycle connection lost")
     for case in (
         "stage-error",
         "stage-error-probe",
@@ -498,7 +511,7 @@ def exercise(root, listener, token, path):
                 }[case],
             )
             if case in ("stage-error-probe", "stage-error-exit"):
-                compound[task] = partials[task][1]
+                compound[task] = (partials[task][1],)
         elif case != "missing-hook":
             end_run(pi)
         if case in ("exit-failure", "wrong-session"):
@@ -553,7 +566,7 @@ def exercise(root, listener, token, path):
         if task in compound:
             report = json.loads(payload)
             assert (
-                compound[task] in report["error"]
+                any(cause in report["error"] for cause in compound[task])
                 and report["reason"] == "Pi worker supervisor failed"
             ), report
             tail = report.get("assistant_diagnostic", {})

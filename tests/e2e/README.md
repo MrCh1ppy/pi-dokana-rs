@@ -72,7 +72,7 @@ Run `cargo test --offline --locked completion::` for the pure settlement transit
 
 `live_transport.py` checks the same task's single/list acceptance snapshots through held startup, paired open, confirmed closed fence, new activation and terminal publication. A true observation followed by closure does not permit a send. Real-Pi branch and hot-wait scenarios cover visibility and parked parents; Rust tests cover generation mismatch and non-running rows even with a live endpoint.
 
-The partial-response failure matrix uses controlled native streams, not a remote provider. It checks a provider error followed by either a mismatched session probe or process exit 19: each sole `needs_review` event retains the supervisor cause, the sanitized `assistant_diagnostic`, and one top-level `partial_responses` list.
+The partial-response failure matrix uses controlled native streams, not a remote provider. Its early-exit case emits A (stop), B (error), then a correlated native input reply on the same stdout stream. Only after receiving the successful receipt does it release the worker to exit, without `agent_settled` or a final probe. The sole review event must retain A, the sanitized B diagnostic and the runtime cause, never B's content. It checks a provider error followed by either a mismatched session probe or process exit 19: each sole `needs_review` event retains the supervisor cause, the sanitized `assistant_diagnostic`, and one top-level `partial_responses` list.
 
 ### Isolated release package
 

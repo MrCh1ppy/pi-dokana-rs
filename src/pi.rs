@@ -59,7 +59,7 @@ pub(crate) struct Messages {
     // One closed occurrence is retained for exact duplicate-end detection, never as history.
     occurrence: Occurrence,
     responses: Vec<String>,
-    // Sanitized failed settlement, retained if a later supervisor check also fails.
+    // Diagnostic evidence only: explicit provider failure at message_end, or a failed settlement.
     failed_tail: Option<Value>,
     settled_aborted: bool,
 }
@@ -148,6 +148,8 @@ impl Messages {
                             if let Some(text) = final_text(m) {
                                 self.failed_tail = None;
                                 self.responses.push(text);
+                            } else if m["stopReason"] == "error" {
+                                self.failed_tail = Some(assistant_diagnostic(Some(m), false));
                             }
                             self.occurrence = Occurrence::Closed(m.clone());
                         }
@@ -284,18 +286,32 @@ pub(crate) fn pi_result(
     pid: Option<u32>,
     stderr: &[String],
 ) -> (String, Value) {
-    let stop_reason = message
-        .and_then(|m| m["stopReason"].as_str())
-        .unwrap_or("missing");
-    let parts = message
-        .and_then(|m| m["content"].as_array())
-        .cloned()
-        .unwrap_or_default();
     if !aborted {
         if let Some(text) = message.and_then(final_text) {
             return ("completed".into(), json!(text));
         }
     }
+    let mut diagnostic = assistant_diagnostic(message, aborted);
+    diagnostic["aborted"] = json!(aborted);
+    diagnostic["task_id"] = json!(task_id);
+    diagnostic["generation"] = json!(generation);
+    diagnostic["worker_pid"] = json!(pid);
+    diagnostic["stderr"] = json!(stderr
+        .iter()
+        .map(|line| safe_error(line))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>());
+    ("needs_review".into(), diagnostic)
+}
+
+fn assistant_diagnostic(message: Option<&Value>, aborted: bool) -> Value {
+    let stop_reason = message
+        .and_then(|m| m["stopReason"].as_str())
+        .unwrap_or("missing");
+    let parts = message
+        .and_then(|m| m["content"].as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let error = message
         .and_then(|m| m["errorMessage"].as_str())
         .map(safe_error);
@@ -319,22 +335,12 @@ pub(crate) fn pi_result(
         .iter()
         .filter_map(|part| part["type"].as_str())
         .collect::<Vec<_>>();
-    let stderr = stderr
-        .iter()
-        .map(|line| safe_error(line))
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>();
     let provider = message.and_then(|m| m["provider"].as_str()).map(safe_error);
     let model = message.and_then(|m| m["model"].as_str()).map(safe_error);
-    (
-        "needs_review".into(),
-        json!({
-            "reason":reason,"error":error,"stop_reason":stop_reason,"aborted":aborted,
-            "content_types":content_types,"provider":provider,"model":model,
-            "task_id":task_id,"generation":generation,"worker_pid":pid,
-            "stderr":stderr,
-        }),
-    )
+    json!({
+        "reason":reason,"error":error,"stop_reason":stop_reason,
+        "content_types":content_types,"provider":provider,"model":model,
+    })
 }
 
 #[cfg(test)]
@@ -418,6 +424,32 @@ mod tests {
             m.result("t", 1, None, &[]).1,
             json!({"prior_responses":["prior"],"final":"retry succeeded"})
         );
+    }
+    #[test]
+    fn observed_provider_failure_survives_until_a_valid_answer_without_settlement() {
+        let mut m = Messages::default();
+        turn(&mut m, answer("A"));
+        let mut progress = answer("progress");
+        progress["stopReason"] = json!("toolUse");
+        turn(&mut m, progress);
+        assert!(m.failed_tail.is_none());
+        let mut b = answer("private failed B");
+        b["stopReason"] = json!("error");
+        b["errorMessage"] = json!("fixture error; token=secret");
+        turn(&mut m, b);
+        let mut report = json!({});
+        m.augment_supervisor_failure(&mut report);
+        assert_eq!(report["partial_responses"], json!(["A"]));
+        assert_eq!(report["assistant_diagnostic"]["stop_reason"], "error");
+        assert_eq!(
+            report["assistant_diagnostic"]["error"],
+            "fixture error; token=[redacted]"
+        );
+        assert!(!report.to_string().contains("private failed B"));
+        turn(&mut m, answer("retry succeeded"));
+        let mut report = json!({});
+        m.augment_supervisor_failure(&mut report);
+        assert_eq!(report, json!({"partial_responses":["A","retry succeeded"]}));
     }
     #[test]
     fn rejects_silent_config_or_session_substitution() {
